@@ -1,0 +1,11 @@
+{
+    "geode": "v6.1.0",
+    "gd": {
+        "android": "*"
+    },
+    "id": "dulpintej.gdautoplay",
+    "name": "GD AutoPlay",
+    "version": "v1.0.0",
+    "developer": "dulpintej",
+    "description": "Basic cube auto-jump mod for Geometry Dash (Android 32-bit)."
+}
