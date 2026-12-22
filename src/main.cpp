@@ -92,7 +92,7 @@ namespace {
         }
 
         void registerWithTouchDispatcher() override {
-            cocos2d::CCTouchDispatcher::sharedDirector()->addTargetedDelegate(
+            cocos2d::CCTouchDispatcher::sharedDispatcher()->addTargetedDelegate(
                 this, INT_MIN + 1, true
             );
         }
@@ -237,7 +237,7 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
         m_fields->m_cacheBuilt = true;
     }
 
-    size_t lowerBoundX(float x) const {
+    size_t lowerBoundX(float x) {
         const auto& obs = m_fields->m_obstacles;
         auto it = std::lower_bound(
             obs.begin(),
@@ -256,7 +256,7 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
         float speedX,
         bool upsideDown,
         bool jumpImmediately
-    ) const {
+    ) {
         SimResult res;
         float x = startX;
         float y = startY;
@@ -345,7 +345,7 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
         return res;
     }
 
-    float computeShipTargetY(float px, float py, float speedX) const {
+    float computeShipTargetY(float px, float py, float speedX) {
         const float lookOffsets[3] = {
             std::max(45.f, speedX * 0.16f),
             std::max(105.f, speedX * 0.34f),
