@@ -1,0 +1,26 @@
+name: Build Geode Mod (Android32)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Android32 .geode
+        uses: geode-sdk/build-geode-mod@main
+        id: build
+        with:
+          target: Android32
+          sdk: latest
+
+      - name: Upload .geode file
+        uses: actions/upload-artifact@v4
+        with:
+          name: GDAutoPlay-Android32
+          path: ${{ steps.build.outputs.build-output }}
