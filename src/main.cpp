@@ -1,637 +1,514 @@
-// Auto play for Geometry Dash (Geode). Built around Stereo Madness.
-//
-// 1) Simple rules make a first guess (when to jump or fly).
-// 2) A learner fixes every death: it replays the inputs that worked,
-//    changes a few right before the death, and tries again.
-//    The real game is the judge, so timings do not have to be guessed.
-//
-// Learning needs NORMAL mode with Auto-Retry ON.
 #include <Geode/Geode.hpp>
-#include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
-#include <Geode/modify/PauseLayer.hpp>
 #include <algorithm>
+#include <climits>
 #include <cmath>
-#include <random>
-#include <sstream>
-#include <string>
 #include <utility>
 #include <vector>
 
 using namespace geode::prelude;
 
-// ===================== LEARNER (plain C++) =====================
-// It only knows ticks (physics steps) and button flips.
-struct Learner {
-    std::vector<int> best;   // ticks where the button flips, furthest try
-    std::vector<int> run;    // same, for the try being played now
-    std::vector<int> noise;  // random flips, used when stuck
-    int bestTick = 0;        // how far the furthest try got
-    int fails = 0;           // tries since the last record
-    int tries = 0;
-    float bestPercent = 0.f;
-    bool bestFlying = false;
-    bool solved = false;
-    bool held = false;
-    // change under test: replay `best` until `cut`, release for `off`
-    // ticks, hold for `on` ticks, then the rules take over
-    int cut = 0, off = 0, on = 0, noiseEnd = 0;
-    std::mt19937 rng{std::random_device{}()};
+namespace {
+    bool g_autoPlayEnabled = true;
 
-    struct Edit { int cut, off, on; };
+    // Cube physics converted from community 1x-block-time values
+    // (1x speed = 311.58 units/s, 1 block = 30 units, T = 30 / 311.58 s)
+    constexpr float kBlockSize          = 30.0f;
+    constexpr float kDefaultSpeed       = 311.58f;   // units/s at 1x speed
+    constexpr float kCubeGravity        = 2834.8f;   // units/s^2 (0.876 * 30 / T^2)
+    constexpr float kCubeJumpVel        = 608.3f;    // units/s   (1.9522 * 30 / T)
+    constexpr float kCubeTerminalVel    = 810.1f;    // units/s   (2.6 * 30 / T)
+    constexpr float kPhysicsDt          = 1.0f / 240.0f;
+    constexpr int   kRolloutTicks       = 136;       // ~0.567 s (> 1 full jump arc)
+    constexpr float kBlockSideKillDepth = 10.5f;     // lethal side penetration depth
 
-    static bool heldAt(std::vector<int> const& flips, int tick) {
-        auto n = std::upper_bound(flips.begin(), flips.end(), tick) - flips.begin();
-        return n % 2 == 1;
-    }
-
-    // once per physics tick; guess() is what the rules would do
-    template <class Guess>
-    bool step(int tick, Guess&& guess) {
-        bool want;
-        if (solved || tick < cut) want = heldAt(best, tick);
-        else if (tick < cut + off) want = false;
-        else if (tick < cut + off + on) want = true;
-        else if (tick < noiseEnd) want = heldAt(noise, tick);
-        else want = guess();
-        if (want != held) {
-            run.push_back(tick);
-            held = want;
-        }
-        return want;
-    }
-
-    // drop the try being played, keep the plan
-    void restart() {
-        run.clear();
-        held = false;
-    }
-
-    // the try ended in a death at `tick`
-    void finish(int tick, bool flying) {
-        tries++;
-        // dying inside the replayed part means the old path drifted
-        bool drifted = tick < cut - 1 || (solved && tick < bestTick);
-        if (drifted || tick > bestTick + 2) {
-            best = run;
-            bestTick = tick;
-            bestFlying = flying;
-            solved = false;
-            fails = 0;
-        } else {
-            fails++;
-        }
-        plan();
-        restart();
-    }
-
-    void win(int tick) {
-        if (!solved) {
-            best = run;
-            bestTick = tick;
-        }
-        solved = true;
-        plan();
-    }
-
-    // targeted changes near the last death, most likely first
-    std::vector<Edit> edits() const {
-        std::vector<Edit> list;
-        auto add = [&](int c, int release, int hold) {
-            if (c >= 0 && c < bestTick) list.push_back({c, release, hold});
-        };
-        if (bestFlying) {
-            // ship: dip or climb for a while, further back each time
-            for (int back : {24, 40, 60, 90, 130, 180, 250}) {
-                for (int len : {12, 28, 56}) {
-                    add(bestTick - back, len, 0);
-                    add(bestTick - back, 0, len);
-                }
-            }
-        } else {
-            // missed jump: add one before the death
-            for (int back : {18, 28, 12, 38, 52, 70}) add(bestTick - back - 1, 1, 8);
-            // early or late jump: move or remove the last three presses
-            int presses = (static_cast<int>(best.size()) + 1) / 2;
-            for (int k = presses - 1; k >= 0 && k >= presses - 3; k--) {
-                int t = best[k * 2];
-                for (int d : {8, 16, 28}) {
-                    add(t - d - 1, 1, 8);  // jump earlier
-                    add(t, d, 8);          // jump later
-                }
-                add(t, 45, 0);             // skip this jump
-            }
-        }
-        return list;
-    }
-
-    int pick(int low, int high) {
-        return low + static_cast<int>(rng() % static_cast<unsigned>(high - low + 1));
-    }
-
-    // still stuck: random presses, reaching further back over time
-    void randomise(int n) {
-        int window = 80 * (1 + (n / 20) % 12);
-        cut = std::max(0, bestTick - pick(1, window));
-        noiseEnd = pick(cut + 20, std::max(cut + 40, bestTick + 60));
-        bool pressing = true;
-        for (int t = cut + pick(0, bestFlying ? 40 : 90); t < noiseEnd; pressing = !pressing) {
-            noise.push_back(t);
-            if (pressing) t += pick(4, bestFlying ? 48 : 12);
-            else t += pick(6, bestFlying ? 48 : 90);
-        }
-    }
-
-    void plan() {
-        cut = off = on = noiseEnd = 0;
-        noise.clear();
-        if (solved || bestTick <= 0) return;
-        auto list = edits();
-        int count = static_cast<int>(list.size());
-        if (fails < count) {
-            cut = list[fails].cut;
-            off = list[fails].off;
-            on = list[fails].on;
-        } else {
-            randomise(fails - count);
-        }
-    }
-
-    std::string save() const {
-        std::ostringstream out;
-        out << bestTick << ' ' << bestFlying << ' ' << solved << ' '
-            << tries << ' ' << bestPercent;
-        for (int f : best) out << ' ' << f;
-        return out.str();
-    }
-
-    void load(std::string const& text) {
-        std::istringstream in(text);
-        best.clear();
-        bestTick = fails = tries = 0;
-        bestPercent = 0.f;
-        bestFlying = solved = false;
-        if (in >> bestTick >> bestFlying >> solved >> tries >> bestPercent) {
-            for (int f; in >> f;) best.push_back(f);
-        }
-        plan();
-        restart();
-    }
-};
-// =================== LEARNER END ===================
-
-static constexpr float TICK_RATE   = 240.f;  // physics steps per second
-static constexpr float LEARN_SPEED = 4.f;    // game speed while learning
-// only used by the first guess
-static constexpr float CUBE_AIR    = 0.43f;  // cube jump duration, seconds
-static constexpr float BLOCK_LEAD  = 0.38f;  // fraction of jump length
-static constexpr float FLY_PREDICT = 0.12f;  // ship look-ahead, seconds
-
-static Learner g_learner;
-static bool g_enabled = true;
-static bool g_botInput = false;  // the bot is pressing right now
-static bool g_died = false;      // this try ended in a death
-static bool g_skipTry = false;   // do not learn from this try
-
-static std::string saveKey(GJGameLevel* level) {
-    return "path-" + std::to_string(level->m_levelID.value());
-}
-
-static void setGameSpeed(float speed) {
-    CCDirector::sharedDirector()->getScheduler()->setTimeScale(speed);
-}
-
-static bool isSolid(GameObject* o) {
-    return o->m_objectType == GameObjectType::Solid ||
-           o->m_objectType == GameObjectType::Slope;
-}
-
-static bool isHazard(GameObject* o) {
-    return o->m_objectType == GameObjectType::Hazard ||
-           o->m_objectType == GameObjectType::AnimatedHazard;
-}
-
-static bool isOrb(GameObject* o) {
-    auto t = o->m_objectType;
-    return t == GameObjectType::YellowJumpRing || t == GameObjectType::PinkJumpRing ||
-           t == GameObjectType::RedJumpRing || t == GameObjectType::GravityRing ||
-           t == GameObjectType::GreenRing;
-}
-
-// horizontal speed in units per second
-static float speedOf(PlayerObject* p) {
-    float s = p->m_playerSpeed;
-    if (s < 0.8f) return 251.16f;
-    if (s < 1.0f) return 311.58f;
-    if (s < 1.2f) return 387.42f;
-    if (s < 1.4f) return 468.f;
-    return 576.f;
-}
-
-class $modify(AutoBot, GJBaseGameLayer) {
-public:
-    struct Fields {
-        std::vector<GameObject*> objects;  // sorted by x
-        GameObject* lastOrb = nullptr;
-        bool holding = false;
-        bool wasFlying = false;
-        bool endFlying = false;
-        int lastTick = -1;
-        int startTick = -1;
-        int guessHold = 0;
-        int cooldown = 0;
-        float lastY = 0.f;
-        float flyFloor = 90.f;
+    struct CachedObstacle {
+        float minX;
+        float maxX;
+        float minY;
+        float maxY;
+        bool isHazard;
     };
 
-    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-        if (!isHalfTick) this->botTick();
-        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+    struct SimResult {
+        int survivedTicks = 0;
+        bool reachedHorizon = false;
+        bool landedSafely = false;
+    };
+
+    inline bool rectsOverlap(
+        float aMinX, float aMaxX, float aMinY, float aMaxY,
+        float bMinX, float bMaxX, float bMinY, float bMaxY
+    ) {
+        return (aMaxX > bMinX && aMinX < bMaxX && aMaxY > bMinY && aMinY < bMaxY);
     }
 
-    // ignore finger taps while the bot is driving
-    void handleButton(bool down, int button, bool isPlayer1) {
-        if (g_enabled && !g_botInput && button == 1 && PlayLayer::get()) return;
-        GJBaseGameLayer::handleButton(down, button, isPlayer1);
-    }
+    class AutoPlayToggleNode : public cocos2d::CCLayer {
+    private:
+        cocos2d::CCPoint m_touchStart{};
+        bool m_dragging = false;
+        cocos2d::CCLabelBMFont* m_label = nullptr;
+        cocos2d::CCLayerColor* m_bg = nullptr;
 
-    void botHold(bool down) {
-        if (m_fields->holding == down) return;
-        m_fields->holding = down;
-        g_botInput = true;
-        this->handleButton(down, 1, true);
-        g_botInput = false;
-    }
-
-    void botTick() {
-        auto pl = PlayLayer::get();
-        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this) return;  // editor
-
-        bool practice = pl->m_isPracticeMode;
-        setGameSpeed(g_enabled && !practice && !g_learner.solved ? LEARN_SPEED : 1.f);
-
-        auto p = m_player1;
-        if (!g_enabled || !p) {
-            this->botHold(false);
-            g_skipTry = true;
-            return;
+    public:
+        static AutoPlayToggleNode* create() {
+            auto ret = new AutoPlayToggleNode();
+            if (ret && ret->init()) {
+                ret->autorelease();
+                return ret;
+            }
+            CC_SAFE_DELETE(ret);
+            return nullptr;
         }
-        if (p->m_isDead) g_died = true;
-        if (g_died) return;
 
-        // ticks are counted from the start of each try
-        int progress = static_cast<int>(m_gameState.m_currentProgress);
-        if (m_fields->startTick < 0) m_fields->startTick = progress;
-        int tick = progress - m_fields->startTick;
-        if (tick == m_fields->lastTick) return;
-        m_fields->lastTick = tick;
+        bool init() override {
+            if (!CCLayer::init()) return false;
 
-        float y = p->getPositionY();
-        float vy = (y - m_fields->lastY) * TICK_RATE;
-        m_fields->lastY = y;
-        if (std::abs(vy) > 1500.f) vy = 0.f;
+            const cocos2d::CCSize size{104.f, 38.f};
+            setContentSize(size);
+            setAnchorPoint({0.5f, 0.5f});
+            ignoreAnchorPointForPosition(false);
+            setTouchEnabled(true);
 
-        bool flying = p->m_isShip || p->m_isBird || p->m_isDart || p->m_isSwing;
-        if (flying && !m_fields->wasFlying) m_fields->flyFloor = std::max(90.f, y - 150.f);
-        m_fields->wasFlying = flying;
-        m_fields->endFlying = p->m_isShip || p->m_isDart;
+            m_bg = cocos2d::CCLayerColor::create({20, 20, 28, 220}, size.width, size.height);
+            addChild(m_bg);
 
-        if (m_fields->objects.empty()) this->botBuildCache();
+            m_label = cocos2d::CCLabelBMFont::create("AUTO: ON", "bigFont.fnt");
+            m_label->setScale(0.40f);
+            m_label->setPosition({size.width * 0.5f, size.height * 0.5f});
+            addChild(m_label);
 
-        auto guess = [&] { return this->botGuess(p, vy); };
-        this->botHold(practice ? guess() : g_learner.step(tick, guess));
-    }
+            auto mod = Mod::get();
+            auto winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
+            float x = mod->getSavedValue<float>("btn-x", winSize.width * 0.84f);
+            float y = mod->getSavedValue<float>("btn-y", winSize.height * 0.82f);
+            setPosition({
+                std::clamp(x, size.width * 0.5f, winSize.width - size.width * 0.5f),
+                std::clamp(y, size.height * 0.5f, winSize.height - size.height * 0.5f)
+            });
 
-    // called right before the level restarts
-    void botEndAttempt() {
-        auto pl = PlayLayer::get();
-        this->botHold(false);
-        if (g_died && !g_skipTry && g_enabled && pl && !pl->m_isPracticeMode &&
-            m_fields->lastTick > 0) {
-            g_learner.finish(m_fields->lastTick, m_fields->endFlying);
-            Mod::get()->setSavedValue<std::string>(saveKey(pl->m_level), g_learner.save());
-        } else {
-            g_learner.restart();  // manual restart: nothing learned or lost
-        }
-        g_died = true;  // stay idle until the restart is done
-    }
-
-    // called right after the level restarts
-    void botStartAttempt() {
-        g_died = false;
-        g_skipTry = false;
-        m_fields->objects.clear();
-        m_fields->lastOrb = nullptr;
-        m_fields->wasFlying = false;
-        m_fields->lastTick = -1;
-        m_fields->startTick = -1;
-        m_fields->guessHold = 0;
-        m_fields->cooldown = 0;
-        if (m_player1) m_fields->lastY = m_player1->getPositionY();
-    }
-
-    void botWin() {
-        g_learner.win(m_fields->lastTick);
-    }
-
-    void botBuildCache() {
-        auto& list = m_fields->objects;
-        for (auto* o : CCArrayExt<GameObject*>(m_objects)) {
-            if (o && (isSolid(o) || isHazard(o) || isOrb(o))) list.push_back(o);
-        }
-        std::sort(list.begin(), list.end(), [](GameObject* a, GameObject* b) {
-            return a->getPositionX() < b->getPositionX();
-        });
-    }
-
-    // objects between x - 90 and x + range
-    std::vector<GameObject*> botNearby(float x, float range) {
-        auto& list = m_fields->objects;
-        auto it = std::lower_bound(list.begin(), list.end(), x - 90.f,
-            [](GameObject* o, float v) { return o->getPositionX() < v; });
-        std::vector<GameObject*> out;
-        for (; it != list.end() && (*it)->getPositionX() <= x + range; ++it) {
-            out.push_back(*it);
-        }
-        return out;
-    }
-
-    // ---------- first guess: rules; the learner fixes the rest ----------
-    bool botGuess(PlayerObject* p, float vy) {
-        float x = p->getPositionX();
-        float y = p->getPositionY();
-        float size = 30.f * p->m_vehicleSize;
-
-        CCRect me(x - size / 2, y - size / 2, size, size);
-        for (auto* o : this->botNearby(x, 60.f)) {
-            if (!isOrb(o) || o == m_fields->lastOrb) continue;
-            if (!me.intersectsRect(o->getObjectRect())) continue;
-            if (m_fields->holding) return false;  // release, then press
-            m_fields->lastOrb = o;
+            refreshVisuals();
             return true;
         }
 
-        if (p->m_isShip || p->m_isBird || p->m_isDart || p->m_isSwing) {
-            return this->botFlyGuess(p, x, y, vy);
-        }
-        return this->botGroundGuess(p, x, y);
-    }
-
-    // cube, robot, ball, spider
-    bool botGroundGuess(PlayerObject* p, float x, float y) {
-        if (m_fields->guessHold > 0) {  // robot holds for height
-            m_fields->guessHold--;
-            return true;
-        }
-        if (!p->m_isOnGround) return false;
-
-        float half = 15.f * p->m_vehicleSize;
-        float speed = speedOf(p);
-        float jumpLen = speed * CUBE_AIR * (p->m_vehicleSize < 1.f ? 0.8f : 1.f);
-        float dir = p->m_isUpsideDown ? -1.f : 1.f;
-
-        // "height" is measured away from the surface the player runs on
-        float bottom = y * dir - half;
-        float top = y * dir + half;
-        float front = x + half;
-
-        bool blockAhead = false;
-        bool onBlock = false;
-        float edge = 0.f;
-        std::vector<std::pair<float, float>> spikes;
-        auto around = this->botNearby(x, jumpLen + 120.f);
-
-        for (auto* o : around) {
-            if (isOrb(o)) continue;
-            CCRect r = o->getObjectRect();
-            float lo = dir > 0 ? r.getMinY() : -r.getMaxY();
-            float hi = dir > 0 ? r.getMaxY() : -r.getMinY();
-
-            if (isHazard(o)) {
-                if (r.getMaxX() > x - half && hi > bottom + 1.f && lo < top + 15.f) {
-                    spikes.push_back({r.getMinX(), r.getMaxX()});
-                }
-                continue;
-            }
-            float gap = r.getMinX() - front;
-            if (hi > bottom + 4.f && lo < top &&
-                gap > -2.f && gap <= speed * CUBE_AIR * BLOCK_LEAD) {
-                blockAhead = true;
-            }
-            if (std::abs(hi - bottom) <= 3.f) {  // the platform we stand on
-                if (!onBlock && r.getMaxX() > x - half && r.getMinX() < front) {
-                    onBlock = true;
-                    edge = r.getMaxX();
-                } else if (onBlock && r.getMinX() <= edge + 2.f) {
-                    edge = std::max(edge, r.getMaxX());
-                }
-            }
+        void registerWithTouchDispatcher() override {
+            cocos2d::CCTouchDispatcher::sharedDirector()->addTargetedDelegate(
+                this, INT_MIN + 1, true
+            );
         }
 
-        bool spikeNow = false;
-        if (!spikes.empty()) {
-            std::sort(spikes.begin(), spikes.end());
-            float start = spikes.front().first;
-            float end = spikes.front().second;
-            for (auto& s : spikes) {
-                if (s.first - end > 24.f) break;  // next group
-                end = std::max(end, s.second);
-            }
-            if (p->m_isBall || p->m_isSpider) {
-                spikeNow = start - front <= speed * 0.12f;
+        void refreshVisuals() {
+            if (!m_label || !m_bg) return;
+            if (g_autoPlayEnabled) {
+                m_label->setString("AUTO: ON");
+                m_bg->setColor({28, 145, 72});
             } else {
-                // center the jump over the whole group
-                spikeNow = (start + end) / 2.f - x <= jumpLen / 2.f;
+                m_label->setString("AUTO: OFF");
+                m_bg->setColor({155, 42, 42});
             }
         }
 
-        // end of a platform with spikes below or a higher block ahead
-        if (onBlock && edge - x <= 10.f && !p->m_isBall && !p->m_isSpider) {
-            for (auto* o : around) {
-                if (isOrb(o)) continue;
-                CCRect r = o->getObjectRect();
-                if (r.getMaxX() <= edge || r.getMinX() > edge + 110.f) continue;
-                float hi = dir > 0 ? r.getMaxY() : -r.getMinY();
-                bool pit = isHazard(o) && hi < bottom;
-                bool stepUp = isSolid(o) && r.getMinX() > edge + 2.f &&
-                              hi > bottom + 4.f && hi <= bottom + 45.f;
-                if (pit || stepUp) blockAhead = true;
+        bool ccTouchBegan(cocos2d::CCTouch* touch, cocos2d::CCEvent* /*event*/) override {
+            if (!touch) return false;
+            auto local = convertToNodeSpace(touch->getLocation());
+            auto size = getContentSize();
+            if (local.x < 0.f || local.y < 0.f || local.x > size.width || local.y > size.height) {
+                return false;
+            }
+            m_touchStart = touch->getLocation();
+            m_dragging = false;
+            return true;
+        }
+
+        void ccTouchMoved(cocos2d::CCTouch* touch, cocos2d::CCEvent* /*event*/) override {
+            if (!touch) return;
+            auto pos = touch->getLocation();
+            if (ccpDistance(pos, m_touchStart) > 10.f) {
+                m_dragging = true;
+            }
+            if (m_dragging) {
+                auto winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
+                auto size = getContentSize();
+                setPosition({
+                    std::clamp(pos.x, size.width * 0.5f, winSize.width - size.width * 0.5f),
+                    std::clamp(pos.y, size.height * 0.5f, winSize.height - size.height * 0.5f)
+                });
             }
         }
 
-        if (!spikeNow && !blockAhead) return false;
-        if (p->m_isRobot) m_fields->guessHold = blockAhead ? 50 : 36;
+        void ccTouchEnded(cocos2d::CCTouch* /*touch*/, cocos2d::CCEvent* /*event*/) override {
+            if (!m_dragging) {
+                g_autoPlayEnabled = !g_autoPlayEnabled;
+                refreshVisuals();
+            } else {
+                auto mod = Mod::get();
+                auto pos = getPosition();
+                mod->setSavedValue<float>("btn-x", pos.x);
+                mod->setSavedValue<float>("btn-y", pos.y);
+            }
+            m_dragging = false;
+        }
+    };
+}
+
+class $modify(SmartAutoPlayLayer, PlayLayer) {
+    struct Fields {
+        std::vector<CachedObstacle> m_obstacles;
+        bool m_cacheBuilt = false;
+        size_t m_cachedObjectCount = 0;
+
+        bool m_holdingJump = false;
+        bool m_hasPrevPos = false;
+        float m_prevX = 0.f;
+        float m_prevY = 0.f;
+        float m_measuredSpeed = kDefaultSpeed;
+        float m_measuredVy = 0.f;
+        float m_baseGroundY = 105.f;
+        bool m_baseGroundCaptured = false;
+
+        AutoPlayToggleNode* m_toggleBtn = nullptr;
+    };
+
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+        auto toggle = AutoPlayToggleNode::create();
+        toggle->setZOrder(999);
+        this->addChild(toggle);
+        m_fields->m_toggleBtn = toggle;
+
+        rebuildCache();
         return true;
     }
 
-    // middle of the open space ahead, closest to the player
-    float botFindGap(float x, float y, float half, float range) {
-        float floor = m_fields->flyFloor;
-        float ceil = floor + 300.f;
-        std::vector<std::pair<float, float>> walls;
-
-        for (auto* o : this->botNearby(x, range)) {
-            if (isOrb(o)) continue;
-            CCRect r = o->getObjectRect();
-            if (r.getMaxX() < x - half) continue;
-            walls.push_back({r.getMinY() - half - 3.f, r.getMaxY() + half + 3.f});
-        }
-        std::sort(walls.begin(), walls.end());
-
-        float best = y;
-        float bestCost = 1e9f;
-        float cursor = floor + half;
-        auto consider = [&](float lo, float hi) {
-            if (hi - lo < 1.f) return;
-            float margin = std::min(12.f, (hi - lo) / 2.f);
-            float target = std::clamp(y, lo + margin, hi - margin);
-            float cost = std::abs(target - y) - std::min(hi - lo, 90.f) * 0.3f;
-            if (cost < bestCost) {
-                bestCost = cost;
-                best = target;
-            }
-        };
-        for (auto& w : walls) {
-            consider(cursor, std::min(w.first, ceil - half));
-            cursor = std::max(cursor, w.second);
-        }
-        consider(cursor, ceil - half);
-        return best;
-    }
-
-    // ship, UFO, wave, swing
-    bool botFlyGuess(PlayerObject* p, float x, float y, float vy) {
-        float half = (p->m_isDart ? 5.f : 15.f) * p->m_vehicleSize;
-        float speed = speedOf(p);
-        float target = this->botFindGap(x, y, half, speed * (p->m_isDart ? 0.18f : 0.4f));
-        bool flipped = p->m_isUpsideDown;
-
-        if (p->m_isDart) return (y < target) != flipped;
-        float future = y + vy * FLY_PREDICT;
-        if (p->m_isShip) return (future < target) != flipped;
-
-        // UFO and swing use short taps
-        if (m_fields->holding) return false;
-        if (m_fields->cooldown > 0) {
-            m_fields->cooldown--;
-            return false;
-        }
-        bool tap = p->m_isSwing ? (future < target) != flipped
-                 : flipped      ? future > target + 8.f
-                                : future < target - 8.f;
-        if (tap) m_fields->cooldown = 24;
-        return tap;
-    }
-};
-
-class $modify(AutoPlayLayer, PlayLayer) {
-public:
-    struct Fields {
-        CCLabelBMFont* label = nullptr;
-    };
-
-    AutoBot* autoBot() {
-        return static_cast<AutoBot*>(static_cast<GJBaseGameLayer*>(this));
-    }
-
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        g_enabled = Mod::get()->getSavedValue<bool>("enabled", true);
-        g_learner.load(Mod::get()->getSavedValue<std::string>(saveKey(level), ""));
-        g_died = g_skipTry = false;
-        return PlayLayer::init(level, useReplay, dontCreateObjects);
-    }
-
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        PlayLayer::destroyPlayer(player, object);
-        // GD also calls this once without killing anyone
-        if (g_died || !player || !player->m_isDead) return;
-        g_died = true;
-        if (g_enabled && !g_skipTry && !m_isPracticeMode) {
-            g_learner.bestPercent = std::max(g_learner.bestPercent, this->getCurrentPercent());
-        }
-    }
-
     void resetLevel() {
-        this->autoBot()->botEndAttempt();
         PlayLayer::resetLevel();
-        this->autoBot()->botStartAttempt();
-        this->botShowStatus();
+        releaseIfHolding();
+        m_fields->m_hasPrevPos = false;
+        m_fields->m_measuredSpeed = kDefaultSpeed;
+        m_fields->m_measuredVy = 0.f;
+        m_fields->m_baseGroundCaptured = false;
+        m_fields->m_cacheBuilt = false;
     }
 
-    void levelComplete() {
-        if (g_enabled && !g_skipTry && !m_isPracticeMode) {
-            g_learner.bestPercent = 100.f;
-            this->autoBot()->botWin();
-            Mod::get()->setSavedValue<std::string>(saveKey(m_level), g_learner.save());
+    void rebuildCache() {
+        m_fields->m_obstacles.clear();
+        if (!m_objects) return;
+
+        size_t count = m_objects->count();
+        m_fields->m_obstacles.reserve(count);
+
+        for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
+            if (!obj) continue;
+            bool isHazard = (obj->m_objectType == GameObjectType::Hazard);
+            bool isSolid  = (obj->m_objectType == GameObjectType::Solid);
+            if (!isHazard && !isSolid) continue;
+
+            auto rect = obj->getObjectRect();
+            if (rect.size.width <= 0.f || rect.size.height <= 0.f) continue;
+
+            float minX = rect.getMinX();
+            float maxX = rect.getMaxX();
+            float minY = rect.getMinY();
+            float maxY = rect.getMaxY();
+
+            // Modest inward trim on hazards to approximate GD's smaller inner spike hitbox
+            if (isHazard) {
+                float padX = std::min(3.5f, rect.size.width * 0.18f);
+                float padY = std::min(3.5f, rect.size.height * 0.18f);
+                minX += padX;
+                maxX -= padX;
+                minY += padY;
+                maxY -= padY;
+            }
+
+            m_fields->m_obstacles.push_back({minX, maxX, minY, maxY, isHazard});
         }
-        setGameSpeed(1.f);
-        PlayLayer::levelComplete();
+
+        std::sort(
+            m_fields->m_obstacles.begin(),
+            m_fields->m_obstacles.end(),
+            [](const CachedObstacle& a, const CachedObstacle& b) {
+                return a.minX < b.minX;
+            }
+        );
+
+        m_fields->m_cachedObjectCount = count;
+        m_fields->m_cacheBuilt = true;
     }
 
-    void onQuit() {
-        setGameSpeed(1.f);
-        PlayLayer::onQuit();
+    size_t lowerBoundX(float x) const {
+        const auto& obs = m_fields->m_obstacles;
+        auto it = std::lower_bound(
+            obs.begin(),
+            obs.end(),
+            x - 60.f,
+            [](const CachedObstacle& o, float val) { return o.minX < val; }
+        );
+        return static_cast<size_t>(it - obs.begin());
     }
 
-    void botShowStatus() {
-        if (!m_fields->label) {
-            auto label = CCLabelBMFont::create("", "bigFont.fnt");
-            label->setScale(0.35f);
-            label->setAnchorPoint({0.f, 1.f});
-            auto win = CCDirector::sharedDirector()->getWinSize();
-            label->setPosition({8.f, win.height - 8.f});
-            this->addChild(label, 1000);
-            m_fields->label = label;
+    SimResult simulateCube(
+        float startX,
+        float startY,
+        float halfW,
+        float halfH,
+        float speedX,
+        bool upsideDown,
+        bool jumpImmediately
+    ) const {
+        SimResult res;
+        float x = startX;
+        float y = startY;
+        float vy = jumpImmediately
+            ? (upsideDown ? -kCubeJumpVel : kCubeJumpVel)
+            : 0.f;
+        float gravSign = upsideDown ? 1.f : -1.f;
+        float groundY = m_fields->m_baseGroundY;
+
+        size_t startIdx = lowerBoundX(startX);
+        const auto& obs = m_fields->m_obstacles;
+
+        for (int t = 1; t <= kRolloutTicks; ++t) {
+            float prevY = y;
+            x += speedX * kPhysicsDt;
+            vy += gravSign * kCubeGravity * kPhysicsDt;
+            vy = std::clamp(vy, -kCubeTerminalVel, kCubeTerminalVel);
+            y += vy * kPhysicsDt;
+
+            if (!upsideDown && y - halfH < groundY) {
+                y = groundY + halfH;
+                vy = 0.f;
+                res.landedSafely = true;
+            }
+
+            float pMinX = x - halfW;
+            float pMaxX = x + halfW;
+            float pMinY = y - halfH;
+            float pMaxY = y + halfH;
+
+            bool crashed = false;
+
+            for (size_t i = startIdx; i < obs.size(); ++i) {
+                const auto& o = obs[i];
+                if (o.minX > pMaxX + 2.f) break;
+                if (o.maxX < pMinX) continue;
+
+                if (!rectsOverlap(pMinX, pMaxX, pMinY, pMaxY, o.minX, o.maxX, o.minY, o.maxY)) {
+                    continue;
+                }
+
+                if (o.isHazard) {
+                    crashed = true;
+                    break;
+                }
+
+                // Safe top landing (or ceiling landing when inverted) vs. lethal side wall hit
+                if (!upsideDown) {
+                    float prevBottom = prevY - halfH;
+                    float penetrationTop = o.maxY - pMinY;
+                    if ((prevBottom >= o.maxY - 6.f || penetrationTop <= kBlockSideKillDepth) && vy <= 0.f) {
+                        y = o.maxY + halfH;
+                        pMinY = y - halfH;
+                        pMaxY = y + halfH;
+                        vy = 0.f;
+                        res.landedSafely = true;
+                    } else {
+                        crashed = true;
+                        break;
+                    }
+                } else {
+                    float prevTop = prevY + halfH;
+                    float penetrationBot = pMaxY - o.minY;
+                    if ((prevTop <= o.minY + 6.f || penetrationBot <= kBlockSideKillDepth) && vy >= 0.f) {
+                        y = o.minY - halfH;
+                        pMinY = y - halfH;
+                        pMaxY = y + halfH;
+                        vy = 0.f;
+                        res.landedSafely = true;
+                    } else {
+                        crashed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (crashed) {
+                res.survivedTicks = t - 1;
+                res.reachedHorizon = false;
+                return res;
+            }
+            res.survivedTicks = t;
         }
-        std::string text;
-        if (g_enabled && g_learner.solved) {
-            text = "Auto: solved";
-        } else if (g_enabled) {
-            text = "Auto: try " + std::to_string(g_learner.tries + 1) + "  best " +
-                   std::to_string(static_cast<int>(g_learner.bestPercent)) + "%";
-        }
-        m_fields->label->setString(text.c_str());
+
+        res.reachedHorizon = true;
+        return res;
     }
-};
 
-// buttons in the pause menu
-class $modify(AutoPauseLayer, PauseLayer) {
-    void customSetup() {
-        PauseLayer::customSetup();
-        setGameSpeed(1.f);
-
-        auto win = CCDirector::sharedDirector()->getWinSize();
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
-        this->addChild(menu, 100);
-
-        auto addButton = [&](char const* text, float y, SEL_MenuHandler handler) {
-            auto sprite = ButtonSprite::create(text);
-            sprite->setScale(0.6f);
-            auto button = CCMenuItemSpriteExtra::create(sprite, this, handler);
-            button->setPosition({win.width - 60.f, y});
-            menu->addChild(button);
+    float computeShipTargetY(float px, float py, float speedX) const {
+        const float lookOffsets[3] = {
+            std::max(45.f, speedX * 0.16f),
+            std::max(105.f, speedX * 0.34f),
+            std::max(175.f, speedX * 0.56f)
         };
-        addButton(g_enabled ? "Auto: ON" : "Auto: OFF", 25.f,
-                  menu_selector(AutoPauseLayer::onToggleAuto));
-        addButton("Clear path", 60.f, menu_selector(AutoPauseLayer::onClearPath));
+
+        float globalFloor = m_fields->m_baseGroundY + 18.f;
+        float globalCeil  = m_fields->m_baseGroundY + 275.f;
+
+        float weightedTarget = 0.f;
+        float weightSum = 0.f;
+        const float weights[3] = {0.50f, 0.32f, 0.18f};
+
+        const auto& obs = m_fields->m_obstacles;
+
+        for (int s = 0; s < 3; ++s) {
+            float sxMin = px + lookOffsets[s] - 20.f;
+            float sxMax = px + lookOffsets[s] + 20.f;
+
+            std::vector<std::pair<float, float>> blocked;
+            size_t idx = lowerBoundX(sxMin);
+            for (size_t i = idx; i < obs.size(); ++i) {
+                const auto& o = obs[i];
+                if (o.minX > sxMax) break;
+                if (o.maxX < sxMin) continue;
+                float pad = o.isHazard ? 14.f : 10.f;
+                blocked.push_back({o.minY - pad, o.maxY + pad});
+            }
+
+            if (blocked.empty()) {
+                float fallbackY = std::clamp(py, globalFloor + 40.f, globalCeil - 40.f);
+                weightedTarget += fallbackY * weights[s];
+                weightSum += weights[s];
+                continue;
+            }
+
+            std::sort(blocked.begin(), blocked.end());
+
+            std::vector<std::pair<float, float>> merged;
+            for (const auto& iv : blocked) {
+                if (merged.empty() || iv.first > merged.back().second) {
+                    merged.push_back(iv);
+                } else {
+                    merged.back().second = std::max(merged.back().second, iv.second);
+                }
+            }
+
+            float bestMid = std::clamp(py, globalFloor + 30.f, globalCeil - 30.f);
+            float bestGap = -1.f;
+            float cur = globalFloor;
+
+            for (const auto& iv : merged) {
+                if (iv.first > cur) {
+                    float gap = iv.first - cur;
+                    if (gap > bestGap) {
+                        bestGap = gap;
+                        bestMid = 0.5f * (cur + iv.first);
+                    }
+                }
+                cur = std::max(cur, iv.second);
+            }
+            if (globalCeil > cur) {
+                float gap = globalCeil - cur;
+                if (gap > bestGap) {
+                    bestGap = gap;
+                    bestMid = 0.5f * (cur + globalCeil);
+                }
+            }
+
+            weightedTarget += bestMid * weights[s];
+            weightSum += weights[s];
+        }
+
+        return (weightSum > 0.f) ? (weightedTarget / weightSum) : py;
     }
 
-    void onToggleAuto(CCObject* sender) {
-        g_enabled = !g_enabled;
-        g_skipTry = true;
-        Mod::get()->setSavedValue<bool>("enabled", g_enabled);
-        auto button = static_cast<CCMenuItemSpriteExtra*>(sender);
-        auto sprite = static_cast<ButtonSprite*>(button->getNormalImage());
-        sprite->setString(g_enabled ? "Auto: ON" : "Auto: OFF");
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+
+        if (!g_autoPlayEnabled || !m_player1 || m_player1->m_isDead || !m_objects) {
+            releaseIfHolding();
+            return;
+        }
+
+        if (!m_fields->m_cacheBuilt || m_objects->count() != m_fields->m_cachedObjectCount) {
+            rebuildCache();
+        }
+
+        auto pos = m_player1->getPosition();
+
+        if (!m_fields->m_baseGroundCaptured && m_player1->m_isOnGround) {
+            auto pRect = m_player1->getObjectRect();
+            m_fields->m_baseGroundY = pRect.size.height > 0.f ? pRect.getMinY() : (pos.y - kBlockSize * 0.5f);
+            m_fields->m_baseGroundCaptured = true;
+        }
+
+        if (m_fields->m_hasPrevPos && dt > 0.0005f && dt < 0.1f) {
+            float rawSpeed = (pos.x - m_fields->m_prevX) / dt;
+            if (rawSpeed > 150.f && rawSpeed < 700.f) {
+                m_fields->m_measuredSpeed = 0.75f * m_fields->m_measuredSpeed + 0.25f * rawSpeed;
+            }
+            float rawVy = (pos.y - m_fields->m_prevY) / dt;
+            m_fields->m_measuredVy = 0.65f * m_fields->m_measuredVy + 0.35f * rawVy;
+        }
+        m_fields->m_prevX = pos.x;
+        m_fields->m_prevY = pos.y;
+        m_fields->m_hasPrevPos = true;
+
+        if (m_player1->m_isShip) {
+            float targetY = computeShipTargetY(pos.x, pos.y, m_fields->m_measuredSpeed);
+            float errorY = targetY - pos.y;
+            float desiredVy = std::clamp(errorY * 5.2f, -320.f, 320.f);
+            setJumpHeld(m_fields->m_measuredVy < desiredVy - 18.f);
+            return;
+        }
+
+        if (!m_player1->m_isOnGround) {
+            releaseIfHolding();
+            return;
+        }
+
+        auto pRect = m_player1->getObjectRect();
+        float halfW = (pRect.size.width > 4.f)  ? pRect.size.width * 0.5f  : kBlockSize * 0.5f;
+        float halfH = (pRect.size.height > 4.f) ? pRect.size.height * 0.5f : kBlockSize * 0.5f;
+
+        SimResult stayResult = simulateCube(
+            pos.x, pos.y, halfW, halfH,
+            m_fields->m_measuredSpeed, m_player1->m_isUpsideDown, false
+        );
+
+        if (stayResult.reachedHorizon) {
+            releaseIfHolding();
+            return;
+        }
+
+        SimResult jumpResult = simulateCube(
+            pos.x, pos.y, halfW, halfH,
+            m_fields->m_measuredSpeed, m_player1->m_isUpsideDown, true
+        );
+
+        bool urgentThreat = stayResult.survivedTicks <= 42;
+        bool jumpBetter   = jumpResult.reachedHorizon || (jumpResult.survivedTicks > stayResult.survivedTicks + 6);
+
+        if (jumpBetter && urgentThreat) {
+            setJumpHeld(true);
+        } else {
+            releaseIfHolding();
+        }
     }
 
-    // forget everything learned on this level (restart the level after)
-    void onClearPath(CCObject*) {
-        if (auto pl = PlayLayer::get()) {
-            g_learner.load("");
-            g_skipTry = true;
-            Mod::get()->setSavedValue<std::string>(saveKey(pl->m_level), "");
+    void setJumpHeld(bool hold) {
+        if (hold && !m_fields->m_holdingJump) {
+            m_fields->m_holdingJump = true;
+            this->handleButton(true, 1, true);
+        } else if (!hold && m_fields->m_holdingJump) {
+            releaseIfHolding();
+        }
+    }
+
+    void releaseIfHolding() {
+        if (m_fields->m_holdingJump) {
+            m_fields->m_holdingJump = false;
+            this->handleButton(false, 1, true);
         }
     }
 };
