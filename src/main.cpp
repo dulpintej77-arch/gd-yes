@@ -1,7 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <algorithm>
 #include <cmath>
-#include <vector>
 
 using namespace geode::prelude;
 
@@ -116,11 +116,13 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
     struct Fields {
         bool m_holdingJump = false;
         int m_holdFrames = 0;
+        float m_shipAnchorY = 0.f;
+        bool m_hasShipAnchor = false;
         AutoPlayToggleNode* m_toggleBtn = nullptr;
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
         auto toggle = AutoPlayToggleNode::create();
         toggle->setZOrder(999);
@@ -133,24 +135,32 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
         PlayLayer::update(dt);
 
         if (!g_autoPlayEnabled || !m_player1) {
+            m_fields->m_hasShipAnchor = false;
             releaseIfHolding();
             return;
         }
 
         auto playerPos = m_player1->getPosition();
-        bool isShip = m_player1->m_isShip; // Verify field name in 2.2091 bindings
+        bool isShip = m_player1->m_isShip;
 
         if (isShip) {
-            // Stereo Madness ship corridor stabilization
-            float targetY = m_player1->m_lastGroundPos.y + 72.f;
+            if (!m_fields->m_hasShipAnchor) {
+                m_fields->m_shipAnchorY = std::clamp(playerPos.y, 60.f, 260.f);
+                m_fields->m_hasShipAnchor = true;
+            }
+            SectionStats stats = scanAhead(playerPos, true);
+            float targetY = m_fields->m_shipAnchorY;
+            if (stats.nearestHazardDx < 90.f) {
+                targetY += 34.f;
+            }
             float diff = targetY - playerPos.y;
-            setJumpHeld(diff > 10.f);
+            setJumpHeld(diff > 8.f);
             return;
         }
 
-        SectionStats stats = scanAhead(playerPos, isShip);
+        m_fields->m_hasShipAnchor = false;
+        SectionStats stats = scanAhead(playerPos, false);
 
-        // Triple/cluster spikes need an earlier, slightly longer hold window
         float baseLookahead = 72.f;
         if (stats.spikeCount >= 3) {
             baseLookahead = 104.f;
@@ -178,7 +188,6 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
 
     SectionStats scanAhead(cocos2d::CCPoint p, bool /*isShip*/) {
         SectionStats out;
-        // Replace with your bindings' object container if m_objects differs
         for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
             if (!obj) continue;
             auto pos = obj->getPosition();
@@ -206,7 +215,7 @@ class $modify(SmartAutoPlayLayer, PlayLayer) {
     void setJumpHeld(bool hold) {
         if (hold && !m_fields->m_holdingJump) {
             m_fields->m_holdingJump = true;
-            this->handleButton(true, 1, true); // Verify signature in 2.2091 bindings
+            this->handleButton(true, 1, true);
         } else if (!hold && m_fields->m_holdingJump) {
             releaseIfHolding();
         }
