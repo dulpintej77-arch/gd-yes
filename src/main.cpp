@@ -650,7 +650,7 @@ static int botKind(GameObject* o) {
     case GameObjectType::ShipPortal: return KindShip;
     case GameObjectType::CubePortal: return KindCube;
     case GameObjectType::InverseGravityPortal: return KindInverse;
-    case GameObjectType::NormalGravityPortal: return KindNormal;
+    case static_cast<GameObjectType>(4): return KindNormal;  // normal gravity portal
     case GameObjectType::YellowJumpPad: return KindPadYellow;
     case GameObjectType::PinkJumpPad: return KindPadPink;
     case GameObjectType::RedJumpPad: return KindPadRed;
@@ -802,6 +802,10 @@ public:
         g_planner.shipBand(band, portal);
         bool top = y > (band.floor + band.ceil) / 2.f;
         float edge = top ? y + 15.f : y - 15.f;
+        // the game's band edges sit on the 30-unit grid
+        float snapped = std::round(edge / 30.f) * 30.f;
+        if (std::abs(edge - snapped) > 1.f) return;
+        edge = snapped;
         // a block can also stop the ship, and that is not the band
         for (int i : g_planner.boxesAt(x)) {
             BotBox const& b = g_planner.boxes[i];
