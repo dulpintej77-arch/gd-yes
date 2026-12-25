@@ -1,12 +1,11 @@
 // Auto play for Geometry Dash 2.2091 (Geode 6).
-// Cube and ship with jump pads, orbs and gravity flips:
-// Stereo Madness, Back On Track, Polargeist, Dry Out.
+// Cube, ship, ball, UFO and wave, with pads, orbs, gravity, mini and speed portals.
 //
-// 1) PLANNER: reads the level's real hitboxes, simulates about 1.2 s ahead
-//    and clicks only when not clicking would end badly.
+// 1) PLANNER: reads the level's real hitboxes, simulates ahead and clicks
+//    only when not clicking would end badly. Plans end on solid footing.
 // 2) LEARNER: if the real game still disagrees, it rewinds a little, tries
-//    another route and leaves more room at that spot. It also remembers
-//    where the game's ship floor and ceiling really are.
+//    another route and leaves more room at that spot.
+// The green line in game is the path the bot means to take.
 //
 // Learning needs NORMAL mode with Auto-Retry ON.
 #include <Geode/Geode.hpp>
@@ -17,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <random>
 #include <sstream>
 #include <string>
@@ -26,54 +26,66 @@
 using namespace geode::prelude;
 
 // ===================== PLANNER (plain C++) =====================
+enum BotMode { ModeCube, ModeShip, ModeBall, ModeUfo, ModeWave };
+
 enum BotKind {
-    KindSolid, KindHazard,                                             // walls
-    KindShip, KindCube, KindInverse, KindNormal,                       // portals
-    KindPadYellow, KindPadPink, KindPadRed, KindPadBlue,               // pads
-    KindOrbYellow, KindOrbPink, KindOrbRed, KindOrbBlue, KindOrbGreen  // orbs
+    KindSolid, KindHazard,                                              // walls
+    KindPadYellow, KindPadPink, KindPadRed, KindPadBlue,                // pads
+    KindOrbYellow, KindOrbPink, KindOrbRed, KindOrbBlue, KindOrbGreen,  // orbs
+    KindCube, KindShip, KindBall, KindUfo, KindWave,                    // mode portals
+    KindInverse, KindNormal, KindBig, KindMini,                         // other portals
+    KindSpeed0, KindSpeed1, KindSpeed2, KindSpeed3, KindSpeed4          // speed portals
 };
 enum BotStyle { StyleLate, StyleEarly, StyleRandom };
+
+static bool isPad(int k) { return k >= KindPadYellow && k <= KindPadBlue; }
+static bool isOrbKind(int k) { return k >= KindOrbYellow && k <= KindOrbGreen; }
+static bool isBandPortal(int k) { return k >= KindShip && k <= KindWave; }
+static bool botFlies(int mode) { return mode == ModeShip || mode == ModeUfo || mode == ModeWave; }
 
 struct BotBox { float x0, x1, y0, y1; int kind; };
 
 // physics per step (240 per second); corrected from the game while it runs
 struct BotPhysics {
-    float vx = 1.29825f;  // forward units
-    float k = 0.225f;     // units moved per 1.0 of y velocity
-    float g = 0.2157f;    // cube gravity
-    float v0 = 11.18f;    // cube jump velocity
+    float vx[5] = {1.0465f, 1.29825f, 1.61425f, 1.95f, 2.4f};  // forward, by speed
+    float k = 0.225f;    // units moved per 1.0 of y velocity
+    float g = 0.2157f;   // cube gravity
+    float ball = 0.6f;   // ball gravity as a share of cube gravity
+    float ufo = 0.5f;    // UFO gravity share
 };
 
 struct BotState {
-    float y = 105.f, vy = 0.f;  // positive vy is up on the screen
+    float x = 0.f, y = 105.f, vy = 0.f;  // positive vy is up on the screen
     float floor = 90.f, ceil = 100000.f;
-    bool ground = true, ship = false, flipped = false;
-    int pad = -1, orb = -1;     // the last pad and orb used
+    bool ground = true, flipped = false, mini = false;
+    int mode = ModeCube, speed = 1;
+    int pad = -1, orb = -1;              // the last pad and orb used
 };
 
 struct BotPlan {
     std::vector<char> hold;       // input for each step ahead
     std::vector<BotState> state;  // expected state before that step
-    float x0 = 0.f, vx = 1.29825f;
 };
 
-struct BotBand { float x, floor, ceil; };  // a ship band seen in the game
+struct BotBand { float x, floor, ceil; };  // a band seen in the game
 
 static void botFlip(BotState& s) {
     s.flipped = !s.flipped;
     s.vy *= 0.5f;
 }
 
+static float botHalf(BotState const& s) {
+    return (s.mode == ModeWave ? 5.f : 15.f) * (s.mini ? 0.6f : 1.f);
+}
+
 struct BotPlanner {
-    static constexpr int HORIZON = 288;  // steps looked ahead
-    static constexpr int SHIP_STEP = 6;  // the ship decides every 6 steps
+    static constexpr int HORIZON = 288;  // steps looked ahead (more if mid air)
     static constexpr size_t TABLE = 1 << 15;
 
     std::vector<BotBox> boxes;              // sorted by x0
     std::vector<std::vector<int>> columns;  // boxes near each 30-unit column
     std::vector<float> columnTop;           // highest block in each column
-    std::vector<int> shipPortals;           // left to right
-    std::vector<BotBand> bands;             // ship bands learned from the game
+    std::vector<BotBand> bands;             // bands learned from the game
     BotPhysics phys;
     std::vector<float> deaths;              // x of past deaths
     std::mt19937 rng{std::random_device{}()};
@@ -99,7 +111,6 @@ struct BotPlanner {
             [](BotBox const& a, BotBox const& b) { return a.x0 < b.x0; });
         columns.clear();
         columnTop.clear();
-        shipPortals.clear();
         for (int i = 0; i < static_cast<int>(boxes.size()); i++) {
             BotBox const& b = boxes[i];
             int first = column(b.x0 - 45.f), last = column(b.x1 + 45.f);
@@ -111,7 +122,6 @@ struct BotPlanner {
             if (b.kind == KindSolid) {
                 for (int c = column(b.x0); c <= column(b.x1); c++) columnTop[c] = std::max(columnTop[c], b.y1);
             }
-            if (b.kind == KindShip) shipPortals.push_back(i);
         }
     }
 
@@ -122,8 +132,8 @@ struct BotPlanner {
         return c < static_cast<int>(columns.size()) ? columns[c] : none;
     }
 
-    static bool touches(BotBox const& b, float x, float y) {
-        return b.x1 > x - 15.f && b.x0 < x + 15.f && b.y1 > y - 15.f && b.y0 < y + 15.f;
+    static bool touches(BotBox const& b, float x, float y, float half) {
+        return b.x1 > x - half && b.x0 < x + half && b.y1 > y - half && b.y0 < y + half;
     }
 
     // highest block around x, used for upside-down flights
@@ -134,8 +144,14 @@ struct BotPlanner {
         return best;
     }
 
-    // the floor and ceiling a ship portal gives
-    void shipBand(BotState& s, BotBox const& portal) const {
+    // floor and ceiling around a height, sized for the mode
+    static void bandAround(BotState& s, float middle) {
+        float height = s.mode == ModeBall ? 240.f : 300.f;
+        s.floor = std::max(90.f, std::floor((middle - height / 2.f) / 30.f) * 30.f);
+        s.ceil = s.floor + height;
+    }
+
+    void band(BotState& s, BotBox const& portal) const {
         for (auto const& b : bands) {
             if (std::abs(b.x - portal.x0) < 1.f) {
                 s.floor = b.floor;
@@ -143,128 +159,163 @@ struct BotPlanner {
                 return;
             }
         }
-        float middle = (portal.y0 + portal.y1) / 2.f;
-        s.floor = std::max(90.f, std::floor((middle - 150.f) / 30.f) * 30.f);
-        s.ceil = s.floor + 300.f;
+        bandAround(s, (portal.y0 + portal.y1) / 2.f);
     }
 
-    // band of the last ship portal reached at x
-    void bandAt(BotState& s, float x) const {
-        for (int i : shipPortals) {
-            if (boxes[i].x0 > x + 15.f) break;
-            shipBand(s, boxes[i]);
-        }
+    float jumpSpeed(BotState const& s) const {
+        static float const jump[5] = {10.62f, 11.18f, 11.42f, 11.23f, 11.23f};
+        return jump[s.speed] * (s.mini ? 0.8f : 1.f);
     }
 
     // an unused orb that a click would take right now, or -1
-    int orbAt(BotState const& s, float x) const {
-        for (int i : boxesAt(x)) {
-            if (boxes[i].kind >= KindOrbYellow && i != s.orb && touches(boxes[i], x, s.y)) return i;
+    int orbAt(BotState const& s) const {
+        float half = botHalf(s);
+        for (int i : boxesAt(s.x)) {
+            if (isOrbKind(boxes[i].kind) && i != s.orb && touches(boxes[i], s.x, s.y, half)) return i;
         }
         return -1;
     }
 
     void takeOrb(BotState& s, int kind) const {
-        float up = s.flipped ? -1.f : 1.f;
-        float jump = phys.v0;
+        bool gravity = kind == KindOrbBlue || kind == KindOrbGreen;
         s.ground = false;
-        if (kind == KindOrbYellow) s.vy = (s.ship ? 8.f : jump) * up;
-        if (kind == KindOrbPink) s.vy = jump * (s.ship ? 0.37f : 0.72f) * up;
-        if (kind == KindOrbRed) s.vy = jump * (s.ship ? 1.f : 1.38f) * up;
-        if (kind == KindOrbBlue) {
-            s.vy = jump * 0.4f * up;
-            botFlip(s);
+        if (s.mode == ModeWave) {
+            if (gravity) botFlip(s);
+            return;
         }
-        if (kind == KindOrbGreen) {
-            s.vy = -jump * (s.ship ? 0.7f : 1.f) * up;
-            botFlip(s);
+        float jump = jumpSpeed(s) * (s.mode == ModeBall ? 0.7f : 1.f);
+        bool ship = s.mode == ModeShip, ufo = s.mode == ModeUfo, ball = s.mode == ModeBall;
+        float v = jump;
+        if (kind == KindOrbYellow && (ship || ufo)) v = 8.f;
+        if (kind == KindOrbPink) v = jump * (ship ? 0.37f : ufo ? 0.42f : ball ? 0.77f : 0.72f);
+        if (kind == KindOrbRed) v = jump * (ship ? 1.f : ufo ? 1.02f : ball ? 1.34f : 1.38f);
+        if (kind == KindOrbBlue) v = jump * 0.4f;
+        if (kind == KindOrbGreen) v = ship ? -jump * 0.7f : ufo ? -8.f : -jump;
+        s.vy = v * (s.flipped ? -1.f : 1.f);
+        if (gravity) botFlip(s);
+    }
+
+    void takePad(BotState& s, int kind) const {
+        s.ground = false;
+        if (s.mode == ModeWave) {
+            if (kind == KindPadBlue) botFlip(s);
+            return;
+        }
+        bool pink = kind == KindPadPink, red = kind == KindPadRed, blue = kind == KindPadBlue;
+        float v;
+        if (s.mode == ModeBall) v = pink ? 6.72f : red ? 12.f : blue ? 3.84f : 9.6f;
+        else if (blue) v = 6.4f;
+        else if (s.mode == ModeShip) v = pink ? 5.6f : red ? 10.08f : 16.f;
+        else if (s.mode == ModeUfo) v = pink ? 6.4f : red ? 9.6f : 8.f;
+        else v = pink ? 10.4f : red ? 20.f : 16.f;
+        s.vy = v * (s.flipped ? -1.f : 1.f);
+        if (blue) botFlip(s);
+    }
+
+    void enterPortal(BotState& s, BotBox const& b) const {
+        int k = b.kind;
+        if (k == KindInverse && !s.flipped) botFlip(s);
+        if (k == KindNormal && s.flipped) botFlip(s);
+        if (k == KindBig) s.mini = false;
+        if (k == KindMini) s.mini = true;
+        if (k >= KindSpeed0) s.speed = k - KindSpeed0;
+        if (k >= KindCube && k <= KindWave) {
+            int mode = k - KindCube;  // same order as BotMode
+            if (s.mode != mode) {
+                s.mode = mode;
+                s.vy *= 0.5f;
+            }
+            if (mode == ModeCube) {
+                s.floor = 90.f;
+                s.ceil = 100000.f;
+            } else {
+                band(s, b);  // a later portal moves the band, even in the same mode
+            }
         }
     }
 
-    static void takePad(BotState& s, int kind) {
-        float up = s.flipped ? -1.f : 1.f;
-        s.ground = false;
-        if (kind == KindPadYellow) s.vy = 16.f * up;
-        if (kind == KindPadPink) s.vy = (s.ship ? 5.6f : 10.4f) * up;
-        if (kind == KindPadRed) s.vy = (s.ship ? 10.08f : 20.f) * up;
-        if (kind == KindPadBlue) {
-            s.vy = 6.4f * up;
-            botFlip(s);
-        }
-    }
-
-    // advance one step, ending at position x; false means death
-    bool move(BotState& s, float x, bool hold, bool prevHold, float margin) const {
-        float const half = 15.f;
-        if (hold && !prevHold) {  // a fresh click takes an orb before this step moves
-            int orb = orbAt(s, x - phys.vx);
+    // advance one step; false means death
+    bool move(BotState& s, bool hold, bool prevHold, float margin) const {
+        bool click = hold && !prevHold;
+        if (click) {  // a click on an orb goes to the orb
+            int orb = orbAt(s);
             if (orb >= 0) {
                 s.orb = orb;
                 takeOrb(s, boxes[orb].kind);
+                click = false;
             }
         }
+        float const half = botHalf(s);
+        float const dx = phys.vx[s.speed];
         float up = s.flipped ? -1.f : 1.f;
-        float vy = s.vy * up;  // positive now means away from the player's floor
-        if (!s.ship) {
-            if (s.ground && hold) vy = phys.v0;
-            vy = std::max(vy - phys.g, -15.f);
+        bool const wave = s.mode == ModeWave;
+
+        if (wave) {  // straight 45 degree lines, steeper when mini
+            s.vy = (hold ? up : -up) * dx * (s.mini ? 2.f : 1.f) / phys.k;
         } else {
-            bool falling = vy < 1.916f;
-            float mult = hold ? -1.f : (falling ? 0.8f : 1.2f);
-            float extra = hold && falling ? 0.5f : 0.4f;
-            vy = std::clamp(vy - phys.g * mult * extra, -6.4f, 8.f);
+            float vy = s.vy * up;  // positive: away from the player's floor
+            if (s.mode == ModeCube) {
+                if (s.ground && hold) vy = jumpSpeed(s);
+                vy = std::max(vy - phys.g, -15.f);
+            } else if (s.mode == ModeShip) {
+                float boost = s.mini ? 1.f / 0.85f : 1.f;
+                bool falling = vy < 1.916f;
+                float mult = hold ? -1.f : (falling ? 0.8f : 1.2f);
+                float extra = hold && falling ? 0.5f : 0.4f;
+                vy = std::clamp(vy - phys.g * mult * extra * boost, -6.4f * boost, 8.f * boost);
+            } else if (s.mode == ModeBall) {
+                if (s.ground && click) {  // leave the surface and switch gravity
+                    static float const flick[5] = {3.186f, 3.354f, 3.426f, 3.369f, 3.369f};
+                    s.vy = flick[s.speed] * up * (s.mini ? 0.8f : 1.f);
+                    botFlip(s);
+                    up = -up;
+                    vy = s.vy * up;
+                }
+                vy = std::max(vy - phys.g * phys.ball, -15.f);
+            } else {  // UFO: each click is a hop
+                if (click) vy = s.mini ? 6.f : 7.f;
+                vy = std::max(vy - phys.g * phys.ufo, -6.4f);
+            }
+            s.vy = vy * up;
         }
-        s.vy = vy * up;
+        s.x += dx;
         s.y += s.vy * phys.k;
         s.ground = false;
 
-        // the level's ground, or the ship's floor and ceiling
-        if (s.y - half <= s.floor && s.vy <= 0.f) {
+        // the level's ground, or the band's floor and ceiling
+        if (s.y - half <= s.floor && (wave || s.vy <= 0.f)) {
             s.y = s.floor + half;
-            s.vy = 0.f;
+            if (!wave) s.vy = 0.f;
             s.ground = !s.flipped;
         }
-        if (s.ship && s.y + half >= s.ceil && s.vy >= 0.f) {
+        if (s.ceil < 50000.f && s.y + half >= s.ceil && (wave || s.vy >= 0.f)) {
             s.y = s.ceil - half;
-            s.vy = 0.f;
+            if (!wave) s.vy = 0.f;
             s.ground = s.flipped;
         }
-        // upside down with no block above: it is flying out of the level
-        if (!s.ship && s.flipped && s.y > std::max(420.f, topNear(x) + 60.f)) return false;
+        // upside-down cube with no block above: it is flying out of the level
+        if (s.mode == ModeCube && s.flipped && s.y > std::max(420.f, topNear(s.x) + 60.f)) return false;
 
-        float const snap = s.ship ? std::clamp(6.f - margin * 0.5f, 4.f, 6.f)
-                                  : std::clamp(10.f - margin, 6.f, 10.f);
+        bool const flyer = botFlies(s.mode);
+        float const snap = flyer ? std::clamp(6.f - margin * 0.5f, 4.f, 6.f)
+                                 : std::clamp(10.f - margin, 4.f, 10.f);
         float const inner = 4.5f + margin * 0.5f;
         float const wide = half + margin;  // extra room around spikes
-        auto const& list = boxesAt(x);
+        auto const& list = boxesAt(s.x);
 
         // pads, portals and blocks first
         for (int i : list) {
             BotBox const& b = boxes[i];
-            if (b.kind == KindHazard || b.kind >= KindOrbYellow || !touches(b, x, s.y)) continue;
-            if (b.kind >= KindPadYellow) {
+            if (b.kind == KindHazard || isOrbKind(b.kind) || !touches(b, s.x, s.y, half)) continue;
+            if (isPad(b.kind)) {
                 if (i > s.pad) {  // each pad fires once
                     s.pad = i;
                     takePad(s, b.kind);
                 }
-            } else if (b.kind == KindShip) {
-                if (!s.ship) {
-                    s.ship = true;
-                    s.vy *= 0.5f;
-                }
-                shipBand(s, b);  // a later ship portal moves the band, even in flight
-            } else if (b.kind == KindCube) {
-                if (s.ship) {
-                    s.ship = false;
-                    s.vy *= 0.5f;
-                    s.floor = 90.f;
-                    s.ceil = 100000.f;
-                }
-            } else if (b.kind == KindInverse) {
-                if (!s.flipped) botFlip(s);
-            } else if (b.kind == KindNormal) {
-                if (s.flipped) botFlip(s);
+            } else if (b.kind >= KindCube) {
+                enterPortal(s, b);
             } else {
+                if (wave) return false;  // the wave dies on any block
                 // a block, seen from the player's side (mirrored when upside down)
                 float d = s.flipped ? -1.f : 1.f;
                 float y = s.y * d, rise = s.vy * d;
@@ -274,10 +325,10 @@ struct BotPlanner {
                     s.y = (hi + half) * d;  // land on it
                     s.vy = 0.f;
                     s.ground = true;
-                } else if (s.ship && rise >= 0.f && y + half <= lo + snap) {
-                    s.y = (lo - half) * d;  // the ship slides along it
+                } else if (flyer && rise >= 0.f && y + half <= lo + snap) {
+                    s.y = (lo - half) * d;  // ship and UFO slide along it
                     s.vy = 0.f;
-                } else if (x + inner > b.x0 && x - inner < b.x1 &&
+                } else if (s.x + inner > b.x0 && s.x - inner < b.x1 &&
                            s.y + inner > b.y0 && s.y - inner < b.y1) {
                     return false;  // crashed into the side
                 }
@@ -286,7 +337,7 @@ struct BotPlanner {
         // then spikes
         for (int i : list) {
             BotBox const& b = boxes[i];
-            if (b.kind != KindHazard || b.x1 <= x - wide || b.x0 >= x + wide) continue;
+            if (b.kind != KindHazard || b.x1 <= s.x - wide || b.x0 >= s.x + wide) continue;
             if (s.y + wide > b.y0 && s.y - wide < b.y1) return false;
         }
         return true;
@@ -301,15 +352,16 @@ struct BotPlanner {
     }
 
     // middle of the open space ahead, closest to the current height
-    float gapTarget(BotState const& s, float x) const {
+    float gapTarget(BotState const& s) const {
         float target;
         // look far ahead first, so climbs and dives start early enough
-        if (gapAhead(s, x, 260.f, target)) return target;
-        gapAhead(s, x, 100.f, target);
+        if (gapAhead(s, 260.f, target)) return target;
+        gapAhead(s, 100.f, target);
         return target;
     }
 
-    bool gapAhead(BotState const& s, float x, float range, float& out) const {
+    bool gapAhead(BotState const& s, float range, float& out) const {
+        float x = s.x, half = botHalf(s);
         std::pair<float, float> walls[96];
         int count = 0;
         int firstColumn = column(x - 15.f);
@@ -319,14 +371,14 @@ struct BotPlanner {
                 BotBox const& b = boxes[i];
                 if (b.kind > KindHazard || std::max(column(b.x0 - 45.f), firstColumn) != c) continue;
                 if (b.x1 <= x - 15.f || b.x0 >= x + range || count == 96) continue;
-                walls[count++] = {b.y0 - 18.f, b.y1 + 18.f};
+                walls[count++] = {b.y0 - half - 3.f, b.y1 + half + 3.f};
             }
         }
         std::sort(walls, walls + count);
         float best = s.y, bestCost = 1e9f;
         bool found = false;
-        float cursor = s.floor + 15.f;
-        float top = std::min(s.ceil, s.floor + 300.f) - 15.f;
+        float cursor = s.floor + half;
+        float top = std::min(s.ceil, s.floor + 300.f) - half;
         auto consider = [&](float lo, float hi) {
             if (hi < lo) return;
             float room = std::min(30.f, (hi - lo) / 2.f);
@@ -352,10 +404,12 @@ struct BotPlanner {
 
     static uint64_t key(int depth, BotState const& s, bool prev) {
         auto q = [](float v) { return static_cast<uint64_t>(std::lround(v) + 32768) & 0xFFFF; };
-        float ys = s.ship ? 0.5f : 4.f;
-        float vs = s.ship ? 2.f : 20.f;
-        return static_cast<uint64_t>(depth) << 40 | q(s.y * ys) << 20 | q(s.vy * vs) << 4 |
-               (s.flipped ? 8u : 0u) | (prev ? 4u : 0u) | (s.ground ? 2u : 0u) | (s.ship ? 1u : 0u);
+        bool fine = s.mode == ModeCube;  // finer steps for the cube
+        uint64_t flags = (s.ground ? 1u : 0u) | (prev ? 2u : 0u) | (s.flipped ? 4u : 0u) |
+                         (s.mini ? 8u : 0u) | (static_cast<uint64_t>(s.mode) << 4) |
+                         (static_cast<uint64_t>(s.speed) << 7);
+        return static_cast<uint64_t>(depth) << 44 | q(s.y * (fine ? 4.f : 0.5f)) << 26 |
+               q(s.vy * (fine ? 20.f : 2.f)) << 10 | flags;
     }
 
     static size_t slotOf(uint64_t k) {
@@ -382,34 +436,45 @@ struct BotPlanner {
     }
 
     // ---- search ----
-    void push(BotState const& s, bool prev, int from, float x0, int style) {
+    static void choose(Node& n, bool first) {
+        n.option[0] = first;
+        n.option[1] = !first;
+        n.count = 2;
+    }
+
+    void push(BotState const& s, bool prev, int from, int style) {
         int depth = from + static_cast<int>(stack.size());
-        float x = x0 + phys.vx * depth;
-        bool orb = orbAt(s, x) >= 0;
         Node n{s, {0, 1}, 1, 0, prev};
-        if (s.ship) {
-            if (stack.empty() || orb || depth % SHIP_STEP == 0) {
+        bool orb = orbAt(s) >= 0;
+        bool random = style == StyleRandom;
+        float up = s.flipped ? -1.f : 1.f;
+
+        if (s.mode == ModeShip || s.mode == ModeWave) {
+            if (stack.empty() || orb || depth % (s.mode == ModeWave ? 4 : 6) == 0) {
                 bool press;
-                if (style == StyleRandom) {
+                if (random) {
                     press = rng() % 2 == 0;
                 } else {
-                    float up = s.flipped ? -1.f : 1.f;
-                    float target = gapTarget(s, x) + (style == StyleEarly ? 20.f * up : 0.f);
-                    // holding pushes the ship "up" from its own point of view
-                    press = (s.y + s.vy * phys.k * 14.f) * up < target * up;
+                    float target = gapTarget(s) + (style == StyleEarly ? 20.f * up : 0.f);
+                    float ahead = s.mode == ModeShip ? s.vy * phys.k * 14.f : 0.f;
+                    // holding pushes the player "up" from its own point of view
+                    press = (s.y + ahead) * up < target * up;
                 }
-                n.option[0] = press;
-                n.option[1] = !press;
-                n.count = 2;
+                choose(n, press);
             } else {
                 n.option[0] = prev;
             }
+        } else if (s.mode == ModeUfo) {
+            if (orb || depth % 6 == 0) {
+                bool hop = random ? rng() % 3 == 0
+                                  : (s.y + s.vy * phys.k * 20.f) * up < (gapTarget(s) - 10.f * up) * up;
+                choose(n, hop);
+            }
         } else if (s.ground || orb) {
-            // "late" tries not clicking first, so it only clicks if it must
-            bool clickFirst = style == StyleEarly || (style == StyleRandom && rng() % 2 == 0);
-            n.option[0] = clickFirst;
-            n.option[1] = !clickFirst;
-            n.count = 2;
+            // orbs are clicked on first contact; jumps only if not jumping fails
+            bool first = orb ? !prev : style == StyleEarly;
+            if (random) first = rng() % 2 == 0;
+            choose(n, first);
         }
         stack.push_back(n);
     }
@@ -423,23 +488,24 @@ struct BotPlanner {
         }
     }
 
-    // depth-first search from step `from`. `out` gets the longest surviving
-    // path; returns true if it lasts until the horizon.
-    bool search(float x0, BotState const& start, bool startHold, int from, int style,
-                float margin, int budget, BotPlan& out) {
+    // depth-first search from step `from`; `out` gets the longest surviving
+    // path. True if it lasts past the horizon and ends on solid footing.
+    bool search(BotState const& start, bool startHold, int from, int style, float margin,
+                int budget, BotPlan& out) {
         stack.clear();
         out.hold.clear();
         out.state.clear();
-        push(start, startHold, from, x0, style);
+        push(start, startHold, from, style);
         size_t deepest = 1;
         bool unsaved = false;
         while (!stack.empty() && budget > 0) {
             int depth = from + static_cast<int>(stack.size()) - 1;
-            if (depth >= HORIZON) {
+            Node& n = stack.back();
+            // a plan must not stop in mid jump: keep looking until standing
+            if (depth >= HORIZON && (n.s.ground || botFlies(n.s.mode) || depth >= 2 * HORIZON)) {
                 copyPath(out);
                 return true;
             }
-            Node& n = stack.back();
             if (n.next >= n.count) {
                 if (unsaved && stack.size() == deepest) {
                     copyPath(out);
@@ -451,11 +517,10 @@ struct BotPlanner {
             }
             bool hold = n.option[static_cast<int>(n.next++)];
             BotState s = n.s;
-            float x = x0 + phys.vx * (depth + 1);
             budget--;
-            if (!move(s, x, hold, n.prev, marginAt(x, margin))) continue;
+            if (!move(s, hold, n.prev, marginAt(s.x, margin))) continue;
             if (isDead(key(depth + 1, s, hold))) continue;
-            push(s, hold, from, x0, style);  // `n` is not valid after this
+            push(s, hold, from, style);  // `n` is not valid after this
             if (stack.size() > deepest) {
                 deepest = stack.size();
                 unsaved = true;
@@ -465,21 +530,20 @@ struct BotPlanner {
         return false;
     }
 
-    // move the next click to the middle of its safe window, to forgive small errors
-    void centerClick(float x0, BotPlan& plan, bool holding, float margin) {
+    // move the next ground jump to the middle of its safe window (orbs stay instant)
+    void centerClick(BotPlan& plan, bool holding, float margin) {
         int size = static_cast<int>(plan.hold.size());
         auto held = [&](int t) { return t > 0 ? plan.hold[t - 1] != 0 : holding; };
         int j = 0;
         while (j < size && !(plan.hold[j] && !held(j))) j++;
-        if (j >= size || plan.state[j].ship) return;
+        if (j >= size || !plan.state[j].ground || orbAt(plan.state[j]) >= 0) return;
 
         BotPlan tail;
         auto clickAt = [&](int t) {
             BotState s = plan.state[t];
-            float x = x0 + phys.vx * (t + 1);
-            if (held(t) || (!s.ground && orbAt(s, x - phys.vx) < 0)) return false;  // does nothing
-            return move(s, x, true, false, marginAt(x, margin)) &&
-                   search(x0, s, true, t + 1, StyleLate, margin, 1500, tail);
+            if (held(t) || !s.ground || orbAt(s) >= 0) return false;
+            return move(s, true, false, marginAt(s.x, margin)) &&
+                   search(s, true, t + 1, StyleLate, margin, 2000, tail);
         };
         int early = j;
         while (early >= 4 && early > j - 40 && clickAt(early - 4)) early -= 4;
@@ -493,22 +557,20 @@ struct BotPlanner {
         plan.state.insert(plan.state.end(), tail.state.begin(), tail.state.end());
     }
 
-    BotPlan make(float x0, BotState const& start, bool holding, int style) {
+    BotPlan make(BotState const& start, bool holding, int style) {
         BotPlan best;
-        // careful first; squeeze through only if nothing roomier works
-        for (float margin : {3.f, 0.f, -2.f}) {
+        // roomy first; squeeze through only if nothing roomier works
+        for (float margin : {5.f, 2.f, 0.f, -2.f}) {
             forgetDead();
             BotPlan plan;
-            int budget = start.ship ? 12000 : 6000;  // keeps each plan cheap
-            if (search(x0, start, holding, 0, style, margin, budget, plan)) {
-                if (style == StyleLate && !start.ship) centerClick(x0, plan, holding, margin);
+            int budget = botFlies(start.mode) ? 10000 : 7000;  // keeps each plan cheap
+            if (search(start, holding, 0, style, margin, budget, plan)) {
+                if (style == StyleLate && start.mode == ModeCube) centerClick(plan, holding, margin);
                 best = std::move(plan);
                 break;
             }
             if (plan.hold.size() > best.hold.size()) best = std::move(plan);
         }
-        best.x0 = x0;
-        best.vx = phys.vx;
         return best;
     }
 };
@@ -590,7 +652,7 @@ struct BotLearner {
         out << bestTick << ' ' << solved << ' ' << tries << ' ' << bestPercent
             << ' ' << deaths.size();
         for (float d : deaths) out << ' ' << static_cast<int>(d);
-        out << ' ' << bands.size();
+        out << " B2 " << bands.size();
         for (auto const& b : bands) out << ' ' << b.x << ' ' << b.floor << ' ' << b.ceil;
         for (int f : best) out << ' ' << f;
         return out.str();
@@ -610,14 +672,23 @@ struct BotLearner {
                 int d = 0;
                 if (in >> d) deaths.push_back(static_cast<float>(d));
             }
+            std::string tag;
+            bool current = (in >> tag) && tag == "B2";
             size_t portals = 0;
-            if (in >> portals) {
-                for (size_t i = 0; i < portals && i < 20; i++) {
-                    BotBand b{};
-                    if (in >> b.x >> b.floor >> b.ceil) bands.push_back(b);
-                }
+            if (current) in >> portals;
+            else portals = std::strtoul(tag.c_str(), nullptr, 10);
+            for (size_t i = 0; i < portals && i < 40; i++) {
+                BotBand b{};
+                if (in >> b.x >> b.floor >> b.ceil && current) bands.push_back(b);
             }
             for (int f; in >> f;) best.push_back(f);
+            // an unfinished path from an older version would repeat old mistakes
+            if (!current && !solved) {
+                best.clear();
+                deaths.clear();
+                bestTick = tries = 0;
+                bestPercent = 0.f;
+            }
         }
         plan();
         restart();
@@ -628,12 +699,12 @@ struct BotLearner {
 static BotPlanner g_planner;
 static BotLearner g_learner;
 static bool g_enabled = true;
+static bool g_showPath = true;
 static bool g_botInput = false;  // the bot is pressing right now
 static bool g_died = false;      // this try ended in a death
 static bool g_skipTry = false;   // do not learn from this try
 
 static std::string saveKey(GJGameLevel* level) {
-    // a new name, so saves from older or experimental builds are ignored
     return "plan3-" + std::to_string(level->m_levelID.value());
 }
 
@@ -642,26 +713,51 @@ static void setGameSpeed(float speed) {
 }
 
 static int botKind(GameObject* o) {
-    switch (o->m_objectType) {
-    case GameObjectType::Solid:
-    case GameObjectType::Slope: return KindSolid;
-    case GameObjectType::Hazard:
-    case GameObjectType::AnimatedHazard: return KindHazard;
-    case GameObjectType::ShipPortal: return KindShip;
-    case GameObjectType::CubePortal: return KindCube;
-    case GameObjectType::InverseGravityPortal: return KindInverse;
-    case static_cast<GameObjectType>(4): return KindNormal;  // normal gravity portal
-    case GameObjectType::YellowJumpPad: return KindPadYellow;
-    case GameObjectType::PinkJumpPad: return KindPadPink;
-    case GameObjectType::RedJumpPad: return KindPadRed;
-    case GameObjectType::GravityPad: return KindPadBlue;
-    case GameObjectType::YellowJumpRing: return KindOrbYellow;
-    case GameObjectType::PinkJumpRing: return KindOrbPink;
-    case GameObjectType::RedJumpRing: return KindOrbRed;
-    case GameObjectType::GravityRing: return KindOrbBlue;
-    case GameObjectType::GreenRing: return KindOrbGreen;
-    default: return -1;
+    if (o->m_isNoTouch) return -1;  // decoration that only looks solid
+    switch (o->m_objectID) {        // speed portals are told apart by their ID
+    case 200: return KindSpeed0;
+    case 201: return KindSpeed1;
+    case 202: return KindSpeed2;
+    case 203: return KindSpeed3;
+    case 1334: return KindSpeed4;
     }
+    int t = static_cast<int>(o->m_objectType);
+    auto is = [t](GameObjectType type) { return t == static_cast<int>(type); };
+    if (is(GameObjectType::Solid) || is(GameObjectType::Slope)) return KindSolid;
+    if (is(GameObjectType::Hazard) || is(GameObjectType::AnimatedHazard)) return KindHazard;
+    if (is(GameObjectType::ShipPortal)) return KindShip;
+    if (is(GameObjectType::CubePortal)) return KindCube;
+    if (is(GameObjectType::InverseGravityPortal)) return KindInverse;
+    if (is(GameObjectType::YellowJumpPad)) return KindPadYellow;
+    if (is(GameObjectType::PinkJumpPad)) return KindPadPink;
+    if (is(GameObjectType::RedJumpPad)) return KindPadRed;
+    if (is(GameObjectType::GravityPad)) return KindPadBlue;
+    if (is(GameObjectType::YellowJumpRing)) return KindOrbYellow;
+    if (is(GameObjectType::PinkJumpRing)) return KindOrbPink;
+    if (is(GameObjectType::RedJumpRing)) return KindOrbRed;
+    if (is(GameObjectType::GravityRing)) return KindOrbBlue;
+    if (is(GameObjectType::GreenRing)) return KindOrbGreen;
+    // GD's own type numbers for the rest
+    if (t == 4) return KindNormal;
+    if (t == 16) return KindBall;
+    if (t == 17) return KindBig;
+    if (t == 18) return KindMini;
+    if (t == 19) return KindUfo;
+    if (t == 26) return KindWave;
+    return -1;
+}
+
+static int botModeOf(PlayerObject* p) {
+    if (p->m_isShip) return ModeShip;
+    if (p->m_isBall) return ModeBall;
+    if (p->m_isBird) return ModeUfo;
+    if (p->m_isDart) return ModeWave;
+    return ModeCube;
+}
+
+static int botSpeed(PlayerObject* p) {
+    float s = p->m_playerSpeed;
+    return s < 0.8f ? 0 : s < 1.0f ? 1 : s < 1.2f ? 2 : s < 1.4f ? 3 : 4;
 }
 
 class $modify(AutoBot, GJBaseGameLayer) {
@@ -674,10 +770,13 @@ public:
         int lastStep = -1;       // last plan index that was used
         int wait = 12;           // steps before the next optional re-plan
         int jumpHold = 0;
+        int orbHold = 0;         // holding an early click until an orb takes it
+        int skipUntil = -1;      // plan steps already covered by an orb click
         bool clickNext = false;  // let go now, click on the next step
         bool airClick = false;   // a click made in the air, still held
         int usedOrb = -1;
-        int restSteps = 0;       // ship resting against something
+        int portal = -1;         // last band portal really flown through
+        int restSteps = 0;       // flyer resting against something
         bool built = false;
         bool holding = false;
         bool practice = false;
@@ -687,8 +786,10 @@ public:
         int cooldown = 0;
         int noise = 0;
         // last step, for measuring the game's physics
-        bool measured = false, lastAir = false, lastShip = false, lastFlipped = false;
+        bool measured = false, lastAir = false, lastFlipped = false;
+        int lastMode = 0, lastSpeed = 1;
         float lastX = 0.f, lastY = 0.f, lastVy = 0.f;
+        CCDrawNode* path = nullptr;
     };
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
@@ -759,63 +860,75 @@ public:
         m_fields->built = true;
     }
 
-    // correct the physics numbers from what the game actually does
+    // follow the band portals really flown through, and correct the physics
     void botMeasure(PlayerObject* p) {
         float x = p->getPositionX(), y = p->getPositionY();
         float vy = static_cast<float>(p->m_yVelocity);
-        bool air = !p->m_isOnGround, ship = p->m_isShip, flipped = p->m_isUpsideDown;
+        bool air = !p->m_isOnGround, flipped = p->m_isUpsideDown;
+        int mode = botModeOf(p), speed = botSpeed(p);
+        float size = p->m_vehicleSize < 1.f ? 0.6f : 1.f;
         BotPhysics& ph = g_planner.phys;
-        if (m_fields->measured && p->m_vehicleSize == 1.f) {
-            float dx = x - m_fields->lastX;
-            if (dx > 0.8f && dx < 3.f) ph.vx = dx;
-            if (air && m_fields->lastAir && ship == m_fields->lastShip &&
-                flipped == m_fields->lastFlipped && std::abs(vy) > 4.f) {
-                float k = (y - m_fields->lastY) / vy;
-                if (k > 0.18f && k < 0.3f) ph.k += 0.2f * (k - ph.k);
-                float g = (m_fields->lastVy - vy) * (flipped ? -1.f : 1.f);
-                if (!ship && g > 0.18f && g < 0.25f) ph.g += 0.2f * (g - ph.g);
-            }
-            // a ship that stops dead may be touching its floor or ceiling
-            bool resting = ship && m_fields->lastShip && std::abs(y - m_fields->lastY) < 0.01f &&
-                           std::abs(vy) < 0.01f;
-            m_fields->restSteps = resting ? m_fields->restSteps + 1 : 0;
-            if (m_fields->restSteps == 3) this->botLearnBand(x, y);
+
+        for (int i : g_planner.boxesAt(x)) {
+            BotBox const& b = g_planner.boxes[i];
+            if (isBandPortal(b.kind) && BotPlanner::touches(b, x, y, 15.f * size)) m_fields->portal = i;
         }
+        if (m_fields->measured && size == 1.f) {
+            float dx = x - m_fields->lastX;
+            if (speed == m_fields->lastSpeed && dx > 0.7f && dx < 3.f) ph.vx[speed] = dx;
+            if (air && m_fields->lastAir && mode == m_fields->lastMode &&
+                flipped == m_fields->lastFlipped && mode != ModeWave) {
+                if (std::abs(vy) > 4.f) {
+                    float k = (y - m_fields->lastY) / vy;
+                    if (k > 0.18f && k < 0.3f) ph.k += 0.2f * (k - ph.k);
+                }
+                float g = (m_fields->lastVy - vy) * (flipped ? -1.f : 1.f);
+                if (mode == ModeCube && g > 0.18f && g < 0.25f) ph.g += 0.2f * (g - ph.g);
+                if (mode == ModeBall && g > 0.08f && g < 0.2f) ph.ball += 0.2f * (g / ph.g - ph.ball);
+                if (mode == ModeUfo && g > 0.06f && g < 0.2f) ph.ufo += 0.1f * (g / ph.g - ph.ufo);
+            }
+        }
+        // a flyer that stops dead may be touching its floor or ceiling
+        bool resting = m_fields->measured && botFlies(mode) && mode == m_fields->lastMode &&
+                       std::abs(y - m_fields->lastY) < 0.01f && std::abs(vy) < 0.01f;
+        m_fields->restSteps = resting ? m_fields->restSteps + 1 : 0;
+        if (m_fields->restSteps == 3) this->botLearnBand(x, y, 15.f * size);
+
         m_fields->measured = true;
         m_fields->lastX = x;
         m_fields->lastY = y;
         m_fields->lastVy = vy;
         m_fields->lastAir = air;
-        m_fields->lastShip = ship;
         m_fields->lastFlipped = flipped;
+        m_fields->lastMode = mode;
+        m_fields->lastSpeed = speed;
     }
 
-    // remember the real ship floor and ceiling for this portal
-    void botLearnBand(float x, float y) {
-        int last = -1;
-        for (int i : g_planner.shipPortals) {
-            if (g_planner.boxes[i].x0 <= x + 15.f) last = i;
-        }
-        if (last < 0) return;
-        BotBox const& portal = g_planner.boxes[last];
+    // remember the real floor and ceiling for the active portal
+    void botLearnBand(float x, float y, float half) {
+        int index = m_fields->portal;
+        if (index < 0 || index >= static_cast<int>(g_planner.boxes.size())) return;
+        BotBox const& portal = g_planner.boxes[index];
         BotState band;
-        g_planner.shipBand(band, portal);
+        band.mode = portal.kind - KindCube;
+        g_planner.band(band, portal);
         bool top = y > (band.floor + band.ceil) / 2.f;
-        float edge = top ? y + 15.f : y - 15.f;
+        float edge = top ? y + half : y - half;
         // the game's band edges sit on the 30-unit grid
         float snapped = std::round(edge / 30.f) * 30.f;
         if (std::abs(edge - snapped) > 1.f) return;
         edge = snapped;
-        // a block can also stop the ship, and that is not the band
+        // a block can also stop the player, and that is not the band
         for (int i : g_planner.boxesAt(x)) {
             BotBox const& b = g_planner.boxes[i];
-            if (b.kind == KindSolid && b.x1 > x - 15.f && b.x0 < x + 15.f &&
+            if (b.kind == KindSolid && b.x1 > x - half && b.x0 < x + half &&
                 std::abs((top ? b.y0 : b.y1) - edge) < 2.f) {
                 return;
             }
         }
-        float floor = top ? std::max(90.f, edge - 300.f) : edge;
-        float ceil = top ? edge : edge + 300.f;
+        float height = band.ceil - band.floor;
+        float floor = top ? std::max(90.f, edge - height) : edge;
+        float ceil = top ? edge : edge + height;
         if (std::abs(floor - band.floor) < 1.f && std::abs(ceil - band.ceil) < 1.f) return;
         for (auto& b : g_planner.bands) {
             if (std::abs(b.x - portal.x0) < 1.f) {
@@ -829,28 +942,35 @@ public:
 
     bool botDecide(PlayerObject* p, int tick) {
         int style = m_fields->practice ? StyleLate : g_learner.styleAt(tick);
-        bool other = p->m_vehicleSize != 1.f || p->m_isBird || p->m_isDart || p->m_isSwing ||
-                     p->m_isBall || p->m_isRobot || p->m_isSpider;
-        return other ? this->botRules(p, style) : this->botFollow(p, style);
+        bool planned = !p->m_isRobot && !p->m_isSpider && !p->m_isSwing;
+        return planned ? this->botFollow(p, style) : this->botRules(p, style);
     }
 
     BotState botRealState(PlayerObject* p) {
-        float x = p->getPositionX();
         BotState now;
+        now.x = p->getPositionX();
         now.y = p->getPositionY();
         now.vy = static_cast<float>(p->m_yVelocity);
         now.ground = p->m_isOnGround;
-        now.ship = p->m_isShip;
         now.flipped = p->m_isUpsideDown;
+        now.mini = p->m_vehicleSize < 1.f;
+        now.mode = botModeOf(p);
+        now.speed = botSpeed(p);
         now.orb = m_fields->usedOrb;
         // a pad we are already touching has fired
-        for (int i : g_planner.boxesAt(x)) {
+        for (int i : g_planner.boxesAt(now.x)) {
             BotBox const& b = g_planner.boxes[i];
-            if (b.kind >= KindPadYellow && b.kind <= KindPadBlue && BotPlanner::touches(b, x, now.y)) {
-                now.pad = std::max(now.pad, i);
+            if (isPad(b.kind) && BotPlanner::touches(b, now.x, now.y, botHalf(now))) now.pad = std::max(now.pad, i);
+        }
+        if (now.mode != ModeCube) {
+            int index = m_fields->portal;
+            if (index >= 0 && index < static_cast<int>(g_planner.boxes.size()) &&
+                g_planner.boxes[index].kind - KindCube == now.mode) {
+                g_planner.band(now, g_planner.boxes[index]);
+            } else {
+                BotPlanner::bandAround(now, now.y);  // no portal seen for this mode
             }
         }
-        if (now.ship) g_planner.bandAt(now, x);
         return now;
     }
 
@@ -864,142 +984,172 @@ public:
         return dy > 2.f || dv > 1.5f;
     }
 
-    // cube and ship: follow the plan; make a new one only when needed
+    // the next planned orb click while still in the air, or -1
+    static int botOrbAhead(BotPlan const& plan, int i) {
+        int size = static_cast<int>(plan.hold.size());
+        for (int n = i + 1; n < size && n <= i + 20; n++) {
+            BotState const& s = plan.state[n];
+            if (s.ground || (s.mode != ModeCube && s.mode != ModeBall)) return -1;
+            if (g_planner.orbAt(s) >= 0) return plan.hold[n] && !plan.hold[n - 1] ? n : -1;
+            if (plan.hold[n]) return -1;
+        }
+        return -1;
+    }
+
+    // follow the plan; make a new one only when needed
     bool botFollow(PlayerObject* p, int style) {
-        float x = p->getPositionX();
         BotState now = this->botRealState(p);
         BotPlan& plan = m_fields->plan;
         int call = m_fields->calls;
         int size = static_cast<int>(plan.hold.size());
-        // place in the plan by distance travelled, not by frame numbers
-        int i = static_cast<int>(std::lround((x - plan.x0) / plan.vx));
+        float reach = g_planner.phys.vx[now.speed] * 0.5f;
+        // the plan step matching where the player is now
+        int i = std::max(m_fields->lastStep, 0);
+        while (i + 1 < size && plan.state[i + 1].x <= now.x + reach) i++;
 
-        bool stale = call != m_fields->lastPlanCall + 1 || i < 0;  // new try or after a replay
+        bool fresh = call == m_fields->lastPlanCall + 1;  // no replay or restart in between
         int age = call - m_fields->madeCall;
+        bool usedUp = size == 0 || now.x > plan.state[size - 1].x + reach;
+        bool stale = !fresh || (size > 0 && now.x < plan.state[0].x - 5.f);
         if (!stale) {
-            if (i >= size) {
-                stale = age >= 4;  // the plan is used up
+            if (usedUp) {
+                stale = age >= 4;
             } else {
                 BotState const& expect = plan.state[i];
-                bool changed = expect.ship != now.ship || expect.flipped != now.flipped ||
-                               (now.ship && std::abs(expect.ceil - now.ceil) > 1.f);
+                bool changed = expect.mode != now.mode || expect.flipped != now.flipped ||
+                               expect.mini != now.mini || expect.speed != now.speed ||
+                               (now.mode != ModeCube && std::abs(expect.ceil - now.ceil) > 1.f);
                 bool off = botOff(plan, i, now);
                 bool clickSoon = false;
                 for (int n = i; n < i + 24 && n < size; n++) clickSoon = clickSoon || plan.hold[n];
-                bool lookFurther = i > BotPlanner::HORIZON / 3 && (now.ship || !clickSoon);
-                bool urgent = changed || (off && now.ground && !now.ship);
+                bool lookFurther = i > BotPlanner::HORIZON / 3 && (botFlies(now.mode) || !clickSoon);
+                bool urgent = changed || (off && now.ground && !botFlies(now.mode));
                 stale = urgent ? age >= 4 : (off || lookFurther) && age >= m_fields->wait;
             }
         }
         if (stale) {
             auto begin = std::chrono::steady_clock::now();
-            plan = g_planner.make(x, now, m_fields->holding, style);
+            plan = g_planner.make(now, m_fields->holding, style);
             float ms = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - begin).count();
             // a slow phone re-plans less often, so planning stays a small load
             m_fields->wait = std::clamp(static_cast<int>(ms * 10.f), 12, 60);
             m_fields->madeCall = call;
             m_fields->lastStep = -1;
+            m_fields->skipUntil = -1;
             size = static_cast<int>(plan.hold.size());
+            usedUp = size == 0;
             i = 0;
+            this->botDrawPlan();
         }
         m_fields->lastPlanCall = call;
 
+        bool flyHold = now.mode == ModeShip || now.mode == ModeWave;  // holding steers
         bool want = false, newClick = false;
-        if (i >= size) {
-            want = now.ship && m_fields->holding;
+        if (usedUp) {
+            want = flyHold && m_fields->holding;
         } else {
             // look at every step since the last one, so a planned click is not skipped
             for (int n = std::clamp(m_fields->lastStep + 1, 0, i); n <= i; n++) {
-                if (!plan.hold[n]) continue;
+                if (!plan.hold[n] || n <= m_fields->skipUntil) continue;
                 if (n == 0 ? !m_fields->holding : !plan.hold[n - 1]) newClick = true;
                 want = true;
             }
-            if (now.ship) want = plan.hold[i];
+            if (flyHold) want = plan.hold[i];
         }
         m_fields->lastStep = i;
 
+        int orb = g_planner.orbAt(now);
+        // an early click is taken by the orb on contact: let go right after
+        if (m_fields->airClick && orb >= 0 && !flyHold) {
+            m_fields->usedOrb = orb;
+            m_fields->airClick = false;
+            m_fields->orbHold = m_fields->jumpHold = 0;
+            m_fields->skipUntil = i + 8;
+            return false;
+        }
+        // click an orb a moment early and keep holding: the game fires it on contact
+        if (!want && !usedUp && !now.ground && orb < 0 && !m_fields->holding &&
+            (now.mode == ModeCube || now.mode == ModeBall)) {
+            int c = botOrbAhead(plan, i);
+            if (c > i) {
+                m_fields->orbHold = c - i + 8;
+                m_fields->skipUntil = c + 8;
+                want = true;
+            }
+        }
+        if (m_fields->orbHold > 0) {
+            m_fields->orbHold--;
+            want = true;
+        }
         // a new click needs the button released first
         if (m_fields->clickNext) {
             m_fields->clickNext = false;
             want = true;
-        } else if (want && newClick && m_fields->holding) {
+        } else if (want && newClick && m_fields->holding && !flyHold) {
             m_fields->clickNext = true;
             m_fields->jumpHold = 0;
             m_fields->airClick = false;
             return false;
         }
-        int orb = g_planner.orbAt(now, x);
-        if (now.ship) {
+        if (flyHold || now.mode == ModeUfo) {
             m_fields->jumpHold = 0;
         } else {
             // keep a jump pressed for a moment, so a small timing error still jumps
-            if (want && orb < 0) m_fields->jumpHold = 4;
+            if (want && orb < 0 && m_fields->orbHold == 0) m_fields->jumpHold = 4;
             if (m_fields->jumpHold > 0) {
                 m_fields->jumpHold--;
                 float rise = now.vy * (now.flipped ? -1.f : 1.f);
-                if (!now.ground && rise > 6.f) m_fields->jumpHold = 0;  // it jumped
+                if (!now.ground && rise > (now.mode == ModeCube ? 6.f : 1.f)) m_fields->jumpHold = 0;
                 else want = true;
             }
         }
-        // remember which orb a click took (a click made in the air counts)
+        // remember which orb a click takes
         bool press = want && !m_fields->holding;
-        if (press) m_fields->airClick = !now.ground;
-        if (!want) m_fields->airClick = false;
-        if ((press || (!now.ship && m_fields->airClick)) && orb >= 0) {
-            m_fields->usedOrb = orb;
-            m_fields->airClick = false;
+        if (press) {
+            m_fields->airClick = orb < 0 && !now.ground;
+            if (orb >= 0) {
+                m_fields->usedOrb = orb;  // the game takes it right now
+                m_fields->skipUntil = std::max(m_fields->skipUntil, i + 2);
+            }
         }
+        if (!want) m_fields->airClick = false;
         return want;
     }
 
-    // simple rules for the modes the planner does not model
+    // simple rules for the modes the planner does not model: robot, spider, swing
     bool botRules(PlayerObject* p, int style) {
         if (m_fields->guessHold > 0) {  // robot holds for height
             m_fields->guessHold--;
             return true;
         }
-        float x = p->getPositionX(), y = p->getPositionY();
-        float half = 15.f * p->m_vehicleSize;
-        float front = x + half;
-        bool want = false;
-
-        BotState me;
-        me.y = y;
-        me.orb = m_fields->usedOrb;
-        int orb = g_planner.orbAt(me, x);
+        BotState now = this->botRealState(p);
+        int orb = g_planner.orbAt(now);
         if (orb >= 0) {
             if (m_fields->holding) return false;  // let go, then click
             m_fields->usedOrb = orb;
             return true;
         }
+        float half = botHalf(now), front = now.x + half;
+        bool want = false;
 
-        if (p->m_isShip || p->m_isBird || p->m_isDart || p->m_isSwing) {
-            BotState s;
-            s.y = y;
-            s.floor = std::max(90.f, y - 150.f);
-            s.ceil = s.floor + 300.f;
-            float target = g_planner.gapTarget(s, x);
-            float future = y + static_cast<float>(p->m_yVelocity) * g_planner.phys.k * 24.f;
-            bool flipped = p->m_isUpsideDown;
-            if (p->m_isDart) {
-                want = (y < target) != flipped;
-            } else if (p->m_isShip) {
-                want = (future < target) != flipped;
-            } else if (!m_fields->holding && m_fields->cooldown == 0) {  // UFO, swing
-                want = p->m_isSwing ? (future < target) != flipped
-                     : flipped      ? future > target + 8.f
-                                    : future < target - 8.f;
+        if (p->m_isSwing) {  // a click switches gravity: steer to the open space
+            now.mode = ModeShip;
+            BotPlanner::bandAround(now, now.y);
+            float target = g_planner.gapTarget(now);
+            float future = now.y + now.vy * g_planner.phys.k * 24.f;
+            if (!m_fields->holding && m_fields->cooldown == 0) {
+                want = (future < target) != now.flipped;
                 if (want) m_fields->cooldown = 24;
             }
             if (m_fields->cooldown > 0) m_fields->cooldown--;
-        } else if (p->m_isOnGround) {
-            float dir = p->m_isUpsideDown ? -1.f : 1.f;
-            float bottom = y * dir - half;
+        } else if (now.ground) {
+            float dir = now.flipped ? -1.f : 1.f;
+            float bottom = now.y * dir - half;
             for (float probe : {front + 10.f, front + 55.f}) {
                 for (int i : g_planner.boxesAt(probe)) {
                     BotBox const& b = g_planner.boxes[i];
-                    if (b.x1 <= x - half || b.kind > KindHazard) continue;
+                    if (b.x1 <= now.x - half || b.kind > KindHazard) continue;
                     float lo = dir > 0 ? b.y0 : -b.y1;
                     float hi = dir > 0 ? b.y1 : -b.y0;
                     if (hi <= bottom + 4.f || lo >= bottom + half * 2 + 15.f) continue;
@@ -1018,6 +1168,29 @@ public:
             }
         }
         return want;
+    }
+
+    // draw the path the bot means to take, with the floor and ceiling it sees
+    void botDrawPlan() {
+        if (!m_fields->path) {
+            auto node = CCDrawNode::create();
+            m_objectLayer->addChild(node, 10000);
+            m_fields->path = node;
+        }
+        m_fields->path->clear();
+        auto const& states = m_fields->plan.state;
+        if (!g_showPath) return;
+        auto line = ccc4f(0.3f, 1.f, 0.3f, 0.9f);
+        auto edge = ccc4f(1.f, 1.f, 0.2f, 0.8f);
+        for (size_t n = 4; n < states.size(); n += 4) {
+            BotState const& a = states[n - 4];
+            BotState const& b = states[n];
+            m_fields->path->drawSegment({a.x, a.y}, {b.x, b.y}, 1.5f, line);
+            if (b.mode != ModeCube) {
+                m_fields->path->drawSegment({a.x, b.floor}, {b.x, b.floor}, 1.f, edge);
+                m_fields->path->drawSegment({a.x, b.ceil}, {b.x, b.ceil}, 1.f, edge);
+            }
+        }
     }
 
     // called right before the level restarts
@@ -1045,13 +1218,17 @@ public:
         g_skipTry = false;
         m_fields->plan.hold.clear();
         m_fields->plan.state.clear();
+        if (m_fields->path) m_fields->path->clear();
         m_fields->calls = 0;
         m_fields->lastPlanCall = -10;
         m_fields->lastStep = -1;
         m_fields->jumpHold = 0;
+        m_fields->orbHold = 0;
+        m_fields->skipUntil = -1;
         m_fields->clickNext = false;
         m_fields->airClick = false;
         m_fields->usedOrb = -1;
+        m_fields->portal = -1;
         m_fields->restSteps = 0;
         m_fields->built = false;
         m_fields->measured = false;
@@ -1079,6 +1256,7 @@ public:
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         g_enabled = Mod::get()->getSavedValue<bool>("enabled", true);
+        g_showPath = Mod::get()->getSavedValue<bool>("show-path", true);
         g_learner.load(Mod::get()->getSavedValue<std::string>(saveKey(level), ""),
                        g_planner.deaths, g_planner.bands);
         g_died = g_skipTry = false;
@@ -1160,15 +1338,26 @@ class $modify(AutoPauseLayer, PauseLayer) {
         addButton(g_enabled ? "Auto: ON" : "Auto: OFF", 25.f,
                   menu_selector(AutoPauseLayer::onToggleAuto));
         addButton("Clear path", 60.f, menu_selector(AutoPauseLayer::onClearPath));
+        addButton(g_showPath ? "Line: ON" : "Line: OFF", 95.f,
+                  menu_selector(AutoPauseLayer::onToggleLine));
     }
 
     void onToggleAuto(CCObject* sender) {
         g_enabled = !g_enabled;
         g_skipTry = true;
         Mod::get()->setSavedValue<bool>("enabled", g_enabled);
+        botRelabel(sender, g_enabled ? "Auto: ON" : "Auto: OFF");
+    }
+
+    void onToggleLine(CCObject* sender) {
+        g_showPath = !g_showPath;
+        Mod::get()->setSavedValue<bool>("show-path", g_showPath);
+        botRelabel(sender, g_showPath ? "Line: ON" : "Line: OFF");
+    }
+
+    static void botRelabel(CCObject* sender, char const* text) {
         auto button = static_cast<CCMenuItemSpriteExtra*>(sender);
-        auto sprite = static_cast<ButtonSprite*>(button->getNormalImage());
-        sprite->setString(g_enabled ? "Auto: ON" : "Auto: OFF");
+        static_cast<ButtonSprite*>(button->getNormalImage())->setString(text);
     }
 
     // forget everything learned on this level (restart the level after)
