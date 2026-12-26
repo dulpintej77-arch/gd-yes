@@ -774,6 +774,7 @@ public:
         int skipUntil = -1;      // plan steps already covered by an orb click
         bool clickNext = false;  // let go now, click on the next step
         bool airClick = false;   // a click made in the air, still held
+        bool releaseNext = false;  // an orb just took the click: let go next step
         int usedOrb = -1;
         int portal = -1;         // last band portal really flown through
         int restSteps = 0;       // flyer resting against something
@@ -1060,13 +1061,19 @@ public:
         m_fields->lastStep = i;
 
         int orb = g_planner.orbAt(now);
-        // an early click is taken by the orb on contact: let go right after
+        // let go after an orb, so the next one gets a fresh click
+        if (m_fields->releaseNext) {
+            m_fields->releaseNext = false;
+            return false;
+        }
+        // an early click is taken by the orb on contact
         if (m_fields->airClick && orb >= 0 && !flyHold) {
             m_fields->usedOrb = orb;
             m_fields->airClick = false;
             m_fields->orbHold = m_fields->jumpHold = 0;
             m_fields->skipUntil = i + 8;
-            return false;
+            m_fields->releaseNext = true;
+            return true;  // keep holding this step so the orb surely fires
         }
         // click an orb a moment early and keep holding: the game fires it on contact
         if (!want && !usedUp && !now.ground && orb < 0 && !m_fields->holding &&
@@ -1110,6 +1117,7 @@ public:
             m_fields->airClick = orb < 0 && !now.ground;
             if (orb >= 0) {
                 m_fields->usedOrb = orb;  // the game takes it right now
+                m_fields->orbHold = 0;
                 m_fields->skipUntil = std::max(m_fields->skipUntil, i + 2);
             }
         }
@@ -1227,6 +1235,7 @@ public:
         m_fields->skipUntil = -1;
         m_fields->clickNext = false;
         m_fields->airClick = false;
+        m_fields->releaseNext = false;
         m_fields->usedOrb = -1;
         m_fields->portal = -1;
         m_fields->restSteps = 0;
