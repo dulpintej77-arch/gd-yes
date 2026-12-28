@@ -404,7 +404,7 @@ struct BotPlanner {
 
     static uint64_t key(int depth, BotState const& s, bool prev) {
         auto q = [](float v) { return static_cast<uint64_t>(std::lround(v) + 32768) & 0xFFFF; };
-        bool fine = s.mode == ModeCube;  // finer steps for the cube
+        bool fine = s.mode == ModeCube || s.mode == ModeBall;  // coarse steps would merge these
         uint64_t flags = (s.ground ? 1u : 0u) | (prev ? 2u : 0u) | (s.flipped ? 4u : 0u) |
                          (s.mini ? 8u : 0u) | (static_cast<uint64_t>(s.mode) << 4) |
                          (static_cast<uint64_t>(s.speed) << 7);
@@ -563,7 +563,7 @@ struct BotPlanner {
         for (float margin : {5.f, 2.f, 0.f, -2.f}) {
             forgetDead();
             BotPlan plan;
-            int budget = botFlies(start.mode) ? 10000 : 7000;  // keeps each plan cheap
+            int budget = botFlies(start.mode) ? 12000 : 7000;  // keeps each plan cheap
             if (search(start, holding, 0, style, margin, budget, plan)) {
                 if (style == StyleLate && start.mode == ModeCube) centerClick(plan, holding, margin);
                 best = std::move(plan);
