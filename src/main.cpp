@@ -13,6 +13,7 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -79,8 +80,8 @@ static float botHalf(BotState const& s) {
 }
 
 struct BotPlanner {
-    static constexpr int HORIZON = 288;  // steps looked ahead (more if mid air)
-    static constexpr size_t TABLE = 1 << 15;
+    static constexpr int HORIZON = 360;  // 1.5s lookahead (covers full pad arcs + landing)
+    static constexpr size_t TABLE = 1 << 16;
 
     std::vector<BotBox> boxes;              // sorted by x0
     std::vector<std::vector<int>> columns;  // boxes near each 30-unit column
@@ -120,7 +121,9 @@ struct BotPlanner {
             }
             for (int c = first; c <= last; c++) columns[c].push_back(i);
             if (b.kind == KindSolid) {
-                for (int c = column(b.x0); c <= column(b.x1); c++) columnTop[c] = std::max(columnTop[c], b.y1);
+                for (int c = column(b.x0); c <= column(b.x1); c++) {
+                    columnTop[c] = std::max(columnTop[c], b.y1);
+                }
             }
         }
     }
@@ -168,8 +171,8 @@ struct BotPlanner {
     }
 
     // an unused orb that a click would take right now, or -1
-    int orbAt(BotState const& s) const {
-        float half = botHalf(s);
+    int orbAt(BotState const& s, float extra = 0.f) const {
+        float half = botHalf(s) + extra;
         for (int i : boxesAt(s.x)) {
             if (isOrbKind(boxes[i].kind) && i != s.orb && touches(boxes[i], s.x, s.y, half)) return i;
         }
@@ -208,7 +211,7 @@ struct BotPlanner {
         else if (s.mode == ModeShip) v = pink ? 5.6f : red ? 10.08f : 16.f;
         else if (s.mode == ModeUfo) v = pink ? 6.4f : red ? 9.6f : 8.f;
         else v = pink ? 10.4f : red ? 20.f : 16.f;
-        s.vy = v * (s.flipped ? -1.f : 1.f);
+        s.vy = v * (s.mini ? 0.8f : 1.f) * (s.flipped ? -1.f : 1.f);
         if (blue) botFlip(s);
     }
 
@@ -294,7 +297,9 @@ struct BotPlanner {
             s.ground = s.flipped;
         }
         // upside-down cube with no block above: it is flying out of the level
-        if (s.mode == ModeCube && s.flipped && s.y > std::max(420.f, topNear(s.x) + 60.f)) return false;
+        if (s.mode == ModeCube && s.flipped && s.y > std::max(420.f, topNear(s.x) + 120.f)) {
+            return false;
+        }
 
         bool const flyer = botFlies(s.mode);
         float const snap = flyer ? std::clamp(6.f - margin * 0.5f, 4.f, 6.f)
@@ -303,38 +308,47 @@ struct BotPlanner {
         float const wide = half + margin;  // extra room around spikes
         auto const& list = boxesAt(s.x);
 
-        // pads, portals and blocks first
+        // Pass 1: pads and portals first (prevents false side-crashes on the block holding a pad)
+        bool hitPad = false;
         for (int i : list) {
             BotBox const& b = boxes[i];
-            if (b.kind == KindHazard || isOrbKind(b.kind) || !touches(b, s.x, s.y, half)) continue;
+            if (!touches(b, s.x, s.y, half)) continue;
             if (isPad(b.kind)) {
                 if (i > s.pad) {  // each pad fires once
                     s.pad = i;
                     takePad(s, b.kind);
+                    hitPad = true;
                 }
             } else if (b.kind >= KindCube) {
                 enterPortal(s, b);
-            } else {
-                if (wave) return false;  // the wave dies on any block
-                // a block, seen from the player's side (mirrored when upside down)
-                float d = s.flipped ? -1.f : 1.f;
-                float y = s.y * d, rise = s.vy * d;
-                float lo = s.flipped ? -b.y1 : b.y0;
-                float hi = s.flipped ? -b.y0 : b.y1;
-                if (rise <= 0.f && y - half >= hi - snap) {
-                    s.y = (hi + half) * d;  // land on it
-                    s.vy = 0.f;
-                    s.ground = true;
-                } else if (flyer && rise >= 0.f && y + half <= lo + snap) {
-                    s.y = (lo - half) * d;  // ship and UFO slide along it
-                    s.vy = 0.f;
-                } else if (s.x + inner > b.x0 && s.x - inner < b.x1 &&
-                           s.y + inner > b.y0 && s.y - inner < b.y1) {
-                    return false;  // crashed into the side
-                }
             }
         }
-        // then spikes
+
+        // Pass 2: solid blocks
+        for (int i : list) {
+            BotBox const& b = boxes[i];
+            if (b.kind != KindSolid || !touches(b, s.x, s.y, half)) continue;
+            if (wave) return false;  // the wave dies on any block
+            // a block, seen from the player's side (mirrored when upside down)
+            float d = s.flipped ? -1.f : 1.f;
+            float y = s.y * d, rise = s.vy * d;
+            float lo = s.flipped ? -b.y1 : b.y0;
+            float hi = s.flipped ? -b.y0 : b.y1;
+            if (hitPad && y - half >= hi - snap - 2.f) continue;
+            if (rise <= 0.f && y - half >= hi - snap) {
+                s.y = (hi + half) * d;  // land on it
+                s.vy = 0.f;
+                s.ground = true;
+            } else if (flyer && rise >= 0.f && y + half <= lo + snap) {
+                s.y = (lo - half) * d;  // ship and UFO slide along it
+                s.vy = 0.f;
+            } else if (s.x + inner > b.x0 && s.x - inner < b.x1 &&
+                       s.y + inner > b.y0 && s.y - inner < b.y1) {
+                return false;  // crashed into the side
+            }
+        }
+
+        // Pass 3: spikes
         for (int i : list) {
             BotBox const& b = boxes[i];
             if (b.kind != KindHazard || b.x1 <= s.x - wide || b.x0 >= s.x + wide) continue;
@@ -353,7 +367,7 @@ struct BotPlanner {
 
     // middle of the open space ahead, closest to the current height
     float gapTarget(BotState const& s) const {
-        float target;
+        float target = s.y;
         // look far ahead first, so climbs and dives start early enough
         if (gapAhead(s, 260.f, target)) return target;
         gapAhead(s, 100.f, target);
@@ -413,7 +427,7 @@ struct BotPlanner {
     }
 
     static size_t slotOf(uint64_t k) {
-        return static_cast<size_t>((k * 0x9E3779B97F4A7C15ull) >> 49);
+        return static_cast<size_t>((k * 0x9E3779B97F4A7C15ull) >> 48) & (TABLE - 1);
     }
 
     bool isDead(uint64_t k) const {
@@ -538,12 +552,17 @@ struct BotPlanner {
         while (j < size && !(plan.hold[j] && !held(j))) j++;
         if (j >= size || !plan.state[j].ground || orbAt(plan.state[j]) >= 0) return;
 
+        // do not shift a ground jump if the plan clicks an orb shortly after
+        for (int n = j + 1; n < size && n <= j + 36; n++) {
+            if (orbAt(plan.state[n]) >= 0 && plan.hold[n]) return;
+        }
+
         BotPlan tail;
         auto clickAt = [&](int t) {
             BotState s = plan.state[t];
             if (held(t) || !s.ground || orbAt(s) >= 0) return false;
             return move(s, true, false, marginAt(s.x, margin)) &&
-                   search(s, true, t + 1, StyleLate, margin, 2000, tail);
+                   search(s, true, t + 1, StyleLate, margin, 3000, tail);
         };
         int early = j;
         while (early >= 4 && early > j - 40 && clickAt(early - 4)) early -= 4;
@@ -559,11 +578,11 @@ struct BotPlanner {
 
     BotPlan make(BotState const& start, bool holding, int style) {
         BotPlan best;
-        // roomy first; squeeze through only if nothing roomier works
-        for (float margin : {5.f, 2.f, 0.f, -2.f}) {
+        // tighter starting margins avoid wasting budget rejecting valid jumps/gaps
+        for (float margin : {3.5f, 1.5f, 0.f, -1.5f}) {
             forgetDead();
             BotPlan plan;
-            int budget = botFlies(start.mode) ? 12000 : 7000;  // keeps each plan cheap
+            int budget = botFlies(start.mode) ? 22000 : 16000;
             if (search(start, holding, 0, style, margin, budget, plan)) {
                 if (style == StyleLate && start.mode == ModeCube) centerClick(plan, holding, margin);
                 best = std::move(plan);
@@ -776,6 +795,8 @@ public:
         bool airClick = false;   // a click made in the air, still held
         bool releaseNext = false;  // an orb just took the click: let go next step
         int usedOrb = -1;
+        std::array<int, 8> usedOrbs{{-1, -1, -1, -1, -1, -1, -1, -1}};
+        size_t usedOrbWrite = 0;
         int portal = -1;         // last band portal really flown through
         int restSteps = 0;       // flyer resting against something
         bool built = false;
@@ -792,6 +813,30 @@ public:
         float lastX = 0.f, lastY = 0.f, lastVy = 0.f;
         CCDrawNode* path = nullptr;
     };
+
+    void markOrbUsed(int orb) {
+        m_fields->usedOrb = orb;
+        m_fields->usedOrbs[m_fields->usedOrbWrite % m_fields->usedOrbs.size()] = orb;
+        m_fields->usedOrbWrite++;
+    }
+
+    bool wasOrbUsed(int orb) const {
+        for (int id : m_fields->usedOrbs) {
+            if (id == orb) return true;
+        }
+        return false;
+    }
+
+    int freshOrbAt(BotState const& s, float extra = 0.f) const {
+        float half = botHalf(s) + extra;
+        for (int i : g_planner.boxesAt(s.x)) {
+            if (isOrbKind(g_planner.boxes[i].kind) && !this->wasOrbUsed(i) &&
+                BotPlanner::touches(g_planner.boxes[i], s.x, s.y, half)) {
+                return i;
+            }
+        }
+        return -1;
+    }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         if (!isHalfTick) this->botTick();
@@ -837,9 +882,9 @@ public:
 
         bool practice = pl->m_isPracticeMode;
         m_fields->practice = practice;
-        // fast through the known part, normal speed where it has to think
+        // fast-forward well before `cut` (4x avoids tick-skip drift on orb chains)
         bool learning = !practice && !g_learner.solved;
-        setGameSpeed(learning && tick < g_learner.cut ? 8.f : 1.f);
+        setGameSpeed(learning && tick + 120 < g_learner.cut ? 4.f : 1.f);
 
         if (!m_fields->built) this->botBuildWorld();
         this->botMeasure(p);
@@ -876,7 +921,10 @@ public:
         }
         if (m_fields->measured && size == 1.f) {
             float dx = x - m_fields->lastX;
-            if (speed == m_fields->lastSpeed && dx > 0.7f && dx < 3.f) ph.vx[speed] = dx;
+            if (speed == m_fields->lastSpeed && dx > 0.7f && dx < 3.f) {
+                // smooth so a single frame hitch cannot corrupt planner speed
+                ph.vx[speed] += 0.25f * (dx - ph.vx[speed]);
+            }
             if (air && m_fields->lastAir && mode == m_fields->lastMode &&
                 flipped == m_fields->lastFlipped && mode != ModeWave) {
                 if (std::abs(vy) > 4.f) {
@@ -961,7 +1009,9 @@ public:
         // a pad we are already touching has fired
         for (int i : g_planner.boxesAt(now.x)) {
             BotBox const& b = g_planner.boxes[i];
-            if (isPad(b.kind) && BotPlanner::touches(b, now.x, now.y, botHalf(now))) now.pad = std::max(now.pad, i);
+            if (isPad(b.kind) && BotPlanner::touches(b, now.x, now.y, botHalf(now))) {
+                now.pad = std::max(now.pad, i);
+            }
         }
         if (now.mode != ModeCube) {
             int index = m_fields->portal;
@@ -988,10 +1038,12 @@ public:
     // the next planned orb click while still in the air, or -1
     static int botOrbAhead(BotPlan const& plan, int i) {
         int size = static_cast<int>(plan.hold.size());
-        for (int n = i + 1; n < size && n <= i + 20; n++) {
+        for (int n = i + 1; n < size && n <= i + 36; n++) {
             BotState const& s = plan.state[n];
             if (s.ground || (s.mode != ModeCube && s.mode != ModeBall)) return -1;
-            if (g_planner.orbAt(s) >= 0) return plan.hold[n] && !plan.hold[n - 1] ? n : -1;
+            if (g_planner.orbAt(s) >= 0) {
+                return (plan.hold[n] && (n == 0 || !plan.hold[n - 1])) ? n : -1;
+            }
             if (plan.hold[n]) return -1;
         }
         return -1;
@@ -1034,7 +1086,7 @@ public:
             float ms = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - begin).count();
             // a slow phone re-plans less often, so planning stays a small load
-            m_fields->wait = std::clamp(static_cast<int>(ms * 10.f), 12, 60);
+            m_fields->wait = std::clamp(static_cast<int>(ms * 8.f), 10, 50);
             m_fields->madeCall = call;
             m_fields->lastStep = -1;
             m_fields->skipUntil = -1;
@@ -1060,27 +1112,27 @@ public:
         }
         m_fields->lastStep = i;
 
-        int orb = g_planner.orbAt(now);
+        int orb = this->freshOrbAt(now);
         // let go after an orb, so the next one gets a fresh click
         if (m_fields->releaseNext) {
             m_fields->releaseNext = false;
             return false;
         }
-        // an early click is taken by the orb on contact
+        // an early buffered click is taken by the orb on contact
         if (m_fields->airClick && orb >= 0 && !flyHold) {
-            m_fields->usedOrb = orb;
+            this->markOrbUsed(orb);
             m_fields->airClick = false;
             m_fields->orbHold = m_fields->jumpHold = 0;
             m_fields->skipUntil = i + 8;
             m_fields->releaseNext = true;
             return true;  // keep holding this step so the orb surely fires
         }
-        // click an orb a moment early and keep holding: the game fires it on contact
+        // click an orb a moment early and keep holding: GD fires it on contact
         if (!want && !usedUp && !now.ground && orb < 0 && !m_fields->holding &&
             (now.mode == ModeCube || now.mode == ModeBall)) {
             int c = botOrbAhead(plan, i);
             if (c > i) {
-                m_fields->orbHold = c - i + 8;
+                m_fields->orbHold = c - i + 10;
                 m_fields->skipUntil = c + 8;
                 want = true;
             }
@@ -1102,21 +1154,33 @@ public:
         if (flyHold || now.mode == ModeUfo) {
             m_fields->jumpHold = 0;
         } else {
-            // keep a jump pressed for a moment, so a small timing error still jumps
+            // keep a ground jump pressed briefly, then release cleanly in mid-air
+            // so upcoming yellow orbs can receive a fresh press
             if (want && orb < 0 && m_fields->orbHold == 0) m_fields->jumpHold = 4;
             if (m_fields->jumpHold > 0) {
                 m_fields->jumpHold--;
                 float rise = now.vy * (now.flipped ? -1.f : 1.f);
-                if (!now.ground && rise > (now.mode == ModeCube ? 6.f : 1.f)) m_fields->jumpHold = 0;
-                else want = true;
+                if (!now.ground && rise > (now.mode == ModeCube ? 3.5f : 1.f)) {
+                    m_fields->jumpHold = 0;
+                    if (m_fields->orbHold == 0 && orb < 0) want = false;
+                } else {
+                    want = true;
+                }
             }
         }
+        // release right before a fresh orb if we are somehow still holding from a jump
+        if (!flyHold && m_fields->holding && !m_fields->airClick &&
+            m_fields->orbHold == 0 && this->freshOrbAt(now, 4.f) >= 0) {
+            m_fields->jumpHold = 0;
+            return false;
+        }
+
         // remember which orb a click takes
         bool press = want && !m_fields->holding;
         if (press) {
             m_fields->airClick = orb < 0 && !now.ground;
             if (orb >= 0) {
-                m_fields->usedOrb = orb;  // the game takes it right now
+                this->markOrbUsed(orb);  // the game takes it right now
                 m_fields->orbHold = 0;
                 m_fields->skipUntil = std::max(m_fields->skipUntil, i + 2);
             }
@@ -1132,10 +1196,10 @@ public:
             return true;
         }
         BotState now = this->botRealState(p);
-        int orb = g_planner.orbAt(now);
+        int orb = this->freshOrbAt(now);
         if (orb >= 0) {
             if (m_fields->holding) return false;  // let go, then click
-            m_fields->usedOrb = orb;
+            this->markOrbUsed(orb);
             return true;
         }
         float half = botHalf(now), front = now.x + half;
@@ -1237,6 +1301,8 @@ public:
         m_fields->airClick = false;
         m_fields->releaseNext = false;
         m_fields->usedOrb = -1;
+        m_fields->usedOrbs.fill(-1);
+        m_fields->usedOrbWrite = 0;
         m_fields->portal = -1;
         m_fields->restSteps = 0;
         m_fields->built = false;
