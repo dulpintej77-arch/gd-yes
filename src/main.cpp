@@ -357,11 +357,14 @@ struct BotPlanner {
         return true;
     }
 
-    // leave more room near places where it died before
+    // add slight clearance near recent deaths, but stop inflating if stuck there repeatedly
     float marginAt(float x, float base) const {
+        if (base <= 0.f) return base;
+        int hits = 0;
         for (float d : deaths) {
-            if (x > d - 100.f && x < d + 30.f) return base + 2.f;
+            if (x > d - 90.f && x < d + 20.f) hits++;
         }
+        if (hits >= 1 && hits < 3) return base + 1.f;
         return base;
     }
 
@@ -789,11 +792,16 @@ public:
         int lastStep = -1;       // last plan index that was used
         int wait = 12;           // steps before the next optional re-plan
         int jumpHold = 0;
-        int orbHold = 0;         // holding an early click until an orb takes it
         int skipUntil = -1;      // plan steps already covered by an orb click
         bool clickNext = false;  // let go now, click on the next step
-        bool airClick = false;   // a click made in the air, still held
-        bool releaseNext = false;  // an orb just took the click: let go next step
+        bool releaseNext = false;  // an orb just confirmed firing: let go next step
+
+        // Pending orb confirmation: only mark an orb used AFTER GD actually fires it
+        int pendingOrb = -1;
+        int pendingOrbTicks = 0;
+        float pendingOrbVy = 0.f;
+        bool pendingOrbFlipped = false;
+
         int usedOrb = -1;
         std::array<int, 8> usedOrbs{{-1, -1, -1, -1, -1, -1, -1, -1}};
         size_t usedOrbWrite = 0;
@@ -1035,18 +1043,13 @@ public:
         return dy > 2.f || dv > 1.5f;
     }
 
-    // the next planned orb click while still in the air, or -1
-    static int botOrbAhead(BotPlan const& plan, int i) {
-        int size = static_cast<int>(plan.hold.size());
-        for (int n = i + 1; n < size && n <= i + 36; n++) {
-            BotState const& s = plan.state[n];
-            if (s.ground || (s.mode != ModeCube && s.mode != ModeBall)) return -1;
-            if (g_planner.orbAt(s) >= 0) {
-                return (plan.hold[n] && (n == 0 || !plan.hold[n - 1])) ? n : -1;
-            }
-            if (plan.hold[n]) return -1;
-        }
-        return -1;
+    // true if the player's actual velocity or gravity confirms an orb just fired in GD
+    bool orbActuallyFired(BotState const& now) {
+        if (m_fields->pendingOrb < 0) return false;
+        if (now.flipped != m_fields->pendingOrbFlipped) return true;
+        float up = now.flipped ? -1.f : 1.f;
+        float dv = (now.vy - m_fields->pendingOrbVy) * up;
+        return dv > 4.f;
     }
 
     // follow the plan; make a new one only when needed
@@ -1056,7 +1059,40 @@ public:
         int call = m_fields->calls;
         int size = static_cast<int>(plan.hold.size());
         float reach = g_planner.phys.vx[now.speed] * 0.5f;
-        // the plan step matching where the player is now
+        bool flyHold = now.mode == ModeShip || now.mode == ModeWave;
+
+        // 1) Check if a pending orb press was actually accepted by the real game
+        if (m_fields->pendingOrb >= 0 && !flyHold) {
+            if (this->orbActuallyFired(now)) {
+                this->markOrbUsed(m_fields->pendingOrb);
+                m_fields->pendingOrb = -1;
+                m_fields->pendingOrbTicks = 0;
+                m_fields->jumpHold = 0;
+                m_fields->releaseNext = true;
+                return true;
+            }
+            // Still touching the orb without firing yet: keep retrying press/release
+            if (BotPlanner::touches(g_planner.boxes[m_fields->pendingOrb],
+                                    now.x, now.y, botHalf(now) + 4.f)) {
+                m_fields->pendingOrbTicks++;
+                if (m_fields->pendingOrbTicks % 2 == 0) {
+                    // Release for 1 tick so the next tick sends a fresh button press inside the orb
+                    return false;
+                }
+                return true;
+            }
+            // Left the orb without firing: DO NOT mark it used
+            m_fields->pendingOrb = -1;
+            m_fields->pendingOrbTicks = 0;
+        }
+
+        // Let go for 1 tick right after a confirmed orb so the next orb gets a clean click
+        if (m_fields->releaseNext) {
+            m_fields->releaseNext = false;
+            return false;
+        }
+
+        // 2) Match current player X to the plan
         int i = std::max(m_fields->lastStep, 0);
         while (i + 1 < size && plan.state[i + 1].x <= now.x + reach) i++;
 
@@ -1097,7 +1133,7 @@ public:
         }
         m_fields->lastPlanCall = call;
 
-        bool flyHold = now.mode == ModeShip || now.mode == ModeWave;  // holding steers
+        // 3) Read planned input for this step
         bool want = false, newClick = false;
         if (usedUp) {
             want = flyHold && m_fields->holding;
@@ -1112,35 +1148,35 @@ public:
         }
         m_fields->lastStep = i;
 
-        int orb = this->freshOrbAt(now);
-        // let go after an orb, so the next one gets a fresh click
-        if (m_fields->releaseNext) {
-            m_fields->releaseNext = false;
-            return false;
-        }
-        // an early buffered click is taken by the orb on contact
-        if (m_fields->airClick && orb >= 0 && !flyHold) {
-            this->markOrbUsed(orb);
-            m_fields->airClick = false;
-            m_fields->orbHold = m_fields->jumpHold = 0;
-            m_fields->skipUntil = i + 8;
-            m_fields->releaseNext = true;
-            return true;  // keep holding this step so the orb surely fires
-        }
-        // click an orb a moment early and keep holding: GD fires it on contact
-        if (!want && !usedUp && !now.ground && orb < 0 && !m_fields->holding &&
-            (now.mode == ModeCube || now.mode == ModeBall)) {
-            int c = botOrbAhead(plan, i);
-            if (c > i) {
-                m_fields->orbHold = c - i + 10;
-                m_fields->skipUntil = c + 8;
-                want = true;
+        int orb = this->freshOrbAt(now, 2.f);
+
+        // If the player is touching a fresh orb AND the plan clicks within the next 6 ticks
+        // (or right now), send a crisp fresh press inside the orb and wait for real GD confirmation
+        if (!flyHold && orb >= 0 && !now.ground && !usedUp) {
+            bool planClicksOrb = want;
+            for (int n = i; n < i + 8 && n < size; n++) {
+                if (plan.hold[n]) {
+                    planClicksOrb = true;
+                    break;
+                }
+            }
+            if (planClicksOrb) {
+                if (m_fields->holding) {
+                    // Must release first so GD sees a fresh press inside the orb
+                    m_fields->jumpHold = 0;
+                    m_fields->clickNext = true;
+                    return false;
+                }
+                m_fields->pendingOrb = orb;
+                m_fields->pendingOrbTicks = 0;
+                m_fields->pendingOrbVy = now.vy;
+                m_fields->pendingOrbFlipped = now.flipped;
+                m_fields->jumpHold = 0;
+                m_fields->skipUntil = i + 6;
+                return true;
             }
         }
-        if (m_fields->orbHold > 0) {
-            m_fields->orbHold--;
-            want = true;
-        }
+
         // a new click needs the button released first
         if (m_fields->clickNext) {
             m_fields->clickNext = false;
@@ -1148,44 +1184,41 @@ public:
         } else if (want && newClick && m_fields->holding && !flyHold) {
             m_fields->clickNext = true;
             m_fields->jumpHold = 0;
-            m_fields->airClick = false;
             return false;
         }
+
+        // keep ground jumps pressed briefly, then ALWAYS release cleanly in mid-air
         if (flyHold || now.mode == ModeUfo) {
             m_fields->jumpHold = 0;
         } else {
-            // keep a ground jump pressed briefly, then release cleanly in mid-air
-            // so upcoming yellow orbs can receive a fresh press
-            if (want && orb < 0 && m_fields->orbHold == 0) m_fields->jumpHold = 4;
+            if (want && orb < 0) m_fields->jumpHold = 3;
             if (m_fields->jumpHold > 0) {
                 m_fields->jumpHold--;
                 float rise = now.vy * (now.flipped ? -1.f : 1.f);
                 if (!now.ground && rise > (now.mode == ModeCube ? 3.5f : 1.f)) {
                     m_fields->jumpHold = 0;
-                    if (m_fields->orbHold == 0 && orb < 0) want = false;
+                    if (orb < 0) want = false;
                 } else {
                     want = true;
                 }
             }
         }
-        // release right before a fresh orb if we are somehow still holding from a jump
-        if (!flyHold && m_fields->holding && !m_fields->airClick &&
-            m_fields->orbHold == 0 && this->freshOrbAt(now, 4.f) >= 0) {
+
+        // Before reaching a fresh orb, never stay stuck holding from an earlier jump
+        if (!flyHold && m_fields->holding && this->freshOrbAt(now, 8.f) >= 0 && orb < 0) {
             m_fields->jumpHold = 0;
             return false;
         }
 
-        // remember which orb a click takes
-        bool press = want && !m_fields->holding;
-        if (press) {
-            m_fields->airClick = orb < 0 && !now.ground;
-            if (orb >= 0) {
-                this->markOrbUsed(orb);  // the game takes it right now
-                m_fields->orbHold = 0;
-                m_fields->skipUntil = std::max(m_fields->skipUntil, i + 2);
-            }
+        // If a fresh click starts right on an orb, track it for confirmation
+        if (want && !m_fields->holding && orb >= 0 && !flyHold) {
+            m_fields->pendingOrb = orb;
+            m_fields->pendingOrbTicks = 0;
+            m_fields->pendingOrbVy = now.vy;
+            m_fields->pendingOrbFlipped = now.flipped;
+            m_fields->skipUntil = std::max(m_fields->skipUntil, i + 4);
         }
-        if (!want) m_fields->airClick = false;
+
         return want;
     }
 
@@ -1295,11 +1328,13 @@ public:
         m_fields->lastPlanCall = -10;
         m_fields->lastStep = -1;
         m_fields->jumpHold = 0;
-        m_fields->orbHold = 0;
         m_fields->skipUntil = -1;
         m_fields->clickNext = false;
-        m_fields->airClick = false;
         m_fields->releaseNext = false;
+        m_fields->pendingOrb = -1;
+        m_fields->pendingOrbTicks = 0;
+        m_fields->pendingOrbVy = 0.f;
+        m_fields->pendingOrbFlipped = false;
         m_fields->usedOrb = -1;
         m_fields->usedOrbs.fill(-1);
         m_fields->usedOrbWrite = 0;
