@@ -139,6 +139,23 @@ struct BotPlanner {
         return b.x1 > x - half && b.x0 < x + half && b.y1 > y - half && b.y0 < y + half;
     }
 
+    // true if there is solid floor (or level ground/ceiling) supporting the player at checkX
+    bool hasFloorUnder(BotState const& s, float checkX) const {
+        float half = botHalf(s);
+        float d = s.flipped ? -1.f : 1.f;
+        float feet = s.y * d - half;
+        float base = s.flipped ? -s.ceil : s.floor;
+        if (std::abs(feet - base) < 4.f) return true;
+        for (int i : boxesAt(checkX)) {
+            BotBox const& b = boxes[i];
+            if (b.kind != KindSolid) continue;
+            if (b.x0 > checkX || b.x1 < checkX) continue;
+            float hi = s.flipped ? -b.y0 : b.y1;
+            if (std::abs(hi - feet) < 6.f) return true;
+        }
+        return false;
+    }
+
     // highest block around x, used for upside-down flights
     float topNear(float x) const {
         float best = -1e9f;
@@ -488,8 +505,11 @@ struct BotPlanner {
                 choose(n, hop);
             }
         } else if (s.ground || orb) {
-            // orbs are clicked on first contact; jumps only if not jumping fails
-            bool first = orb ? !prev : style == StyleEarly;
+            // Prefer jumping when standing at the drop-off edge of a raised pillar
+            // (DFS still backtracks to walking off if jumping hits something)
+            bool atPillarEdge = s.mode == ModeCube && s.ground && !orb &&
+                                !hasFloorUnder(s, s.x + botHalf(s) + 10.f);
+            bool first = orb ? !prev : (atPillarEdge || style == StyleEarly);
             if (random) first = rng() % 2 == 0;
             choose(n, first);
         }
@@ -547,13 +567,16 @@ struct BotPlanner {
         return false;
     }
 
-    // move the next ground jump to the middle of its safe window (orbs stay instant)
+    // move the next ground jump to the middle of its safe window (orbs & cliff edges stay put)
     void centerClick(BotPlan& plan, bool holding, float margin) {
         int size = static_cast<int>(plan.hold.size());
         auto held = [&](int t) { return t > 0 ? plan.hold[t - 1] != 0 : holding; };
         int j = 0;
         while (j < size && !(plan.hold[j] && !held(j))) j++;
         if (j >= size || !plan.state[j].ground || orbAt(plan.state[j]) >= 0) return;
+
+        // keep jumps at the edge of a raised pillar right at the edge
+        if (!hasFloorUnder(plan.state[j], plan.state[j].x + botHalf(plan.state[j]) + 10.f)) return;
 
         // do not shift a ground jump if the plan clicks an orb shortly after
         for (int n = j + 1; n < size && n <= j + 36; n++) {
@@ -1063,27 +1086,29 @@ public:
 
         // 1) Check if a pending orb press was actually accepted by the real game
         if (m_fields->pendingOrb >= 0 && !flyHold) {
-            if (this->orbActuallyFired(now)) {
+            if (m_fields->pendingOrb >= static_cast<int>(g_planner.boxes.size())) {
+                m_fields->pendingOrb = -1;
+                m_fields->pendingOrbTicks = 0;
+            } else if (this->orbActuallyFired(now)) {
                 this->markOrbUsed(m_fields->pendingOrb);
                 m_fields->pendingOrb = -1;
                 m_fields->pendingOrbTicks = 0;
                 m_fields->jumpHold = 0;
                 m_fields->releaseNext = true;
                 return true;
-            }
-            // Still touching the orb without firing yet: keep retrying press/release
-            if (BotPlanner::touches(g_planner.boxes[m_fields->pendingOrb],
-                                    now.x, now.y, botHalf(now) + 4.f)) {
+            } else if (BotPlanner::touches(g_planner.boxes[m_fields->pendingOrb],
+                                           now.x, now.y, botHalf(now) + 4.f)) {
                 m_fields->pendingOrbTicks++;
-                if (m_fields->pendingOrbTicks % 2 == 0) {
-                    // Release for 1 tick so the next tick sends a fresh button press inside the orb
+                // Wait up to 4 ticks for GD to register the press before cycling release/press
+                if (m_fields->pendingOrbTicks >= 4 && m_fields->pendingOrbTicks % 2 == 0) {
                     return false;
                 }
                 return true;
+            } else {
+                // Left the orb without firing: DO NOT mark it used
+                m_fields->pendingOrb = -1;
+                m_fields->pendingOrbTicks = 0;
             }
-            // Left the orb without firing: DO NOT mark it used
-            m_fields->pendingOrb = -1;
-            m_fields->pendingOrbTicks = 0;
         }
 
         // Let go for 1 tick right after a confirmed orb so the next orb gets a clean click
@@ -1150,11 +1175,11 @@ public:
 
         int orb = this->freshOrbAt(now, 2.f);
 
-        // If the player is touching a fresh orb AND the plan clicks within the next 6 ticks
-        // (or right now), send a crisp fresh press inside the orb and wait for real GD confirmation
+        // If touching a fresh orb AND the plan clicks within the next 12 ticks,
+        // send a crisp fresh press inside the orb and wait for real GD confirmation
         if (!flyHold && orb >= 0 && !now.ground && !usedUp) {
             bool planClicksOrb = want;
-            for (int n = i; n < i + 8 && n < size; n++) {
+            for (int n = i; n < i + 12 && n < size; n++) {
                 if (plan.hold[n]) {
                     planClicksOrb = true;
                     break;
@@ -1162,7 +1187,6 @@ public:
             }
             if (planClicksOrb) {
                 if (m_fields->holding) {
-                    // Must release first so GD sees a fresh press inside the orb
                     m_fields->jumpHold = 0;
                     m_fields->clickNext = true;
                     return false;
