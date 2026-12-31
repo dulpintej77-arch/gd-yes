@@ -820,14 +820,14 @@ public:
         m_fields->usedOrbWrite++;
     }
 
-    bool wasOrbUsed(int orb) const {
+    bool wasOrbUsed(int orb) {
         for (int id : m_fields->usedOrbs) {
             if (id == orb) return true;
         }
         return false;
     }
 
-    int freshOrbAt(BotState const& s, float extra = 0.f) const {
+    int freshOrbAt(BotState const& s, float extra = 0.f) {
         float half = botHalf(s) + extra;
         for (int i : g_planner.boxesAt(s.x)) {
             if (isOrbKind(g_planner.boxes[i].kind) && !this->wasOrbUsed(i) &&
