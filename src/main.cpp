@@ -35,7 +35,8 @@ enum BotKind {
     KindOrbYellow, KindOrbPink, KindOrbRed, KindOrbBlue, KindOrbGreen,  // orbs
     KindCube, KindShip, KindBall, KindUfo, KindWave,                    // mode portals
     KindInverse, KindNormal, KindBig, KindMini,                         // other portals
-    KindSpeed0, KindSpeed1, KindSpeed2, KindSpeed3, KindSpeed4          // speed portals
+    KindSpeed0, KindSpeed1, KindSpeed2, KindSpeed3, KindSpeed4,         // speed portals
+    KindMirrorInverse, KindMirrorNormal                                 // mirror portals (reverse travel)
 };
 enum BotStyle { StyleLate, StyleEarly, StyleRandom };
 
@@ -59,6 +60,7 @@ struct BotState {
     float x = 0.f, y = 105.f, vy = 0.f;  // positive vy is up on the screen
     float floor = 90.f, ceil = 100000.f;
     bool ground = true, flipped = false, mini = false;
+    bool left = false;                   // mirror portal: travel is right-to-left
     int mode = ModeCube, speed = 1;
     int pad = -1, orb = -1;              // the last pad and orb used
 };
@@ -156,11 +158,13 @@ struct BotPlanner {
         return false;
     }
 
-    // highest block around x, used for upside-down flights
-    float topNear(float x) const {
+    // highest block around x, used for upside-down flights (looks in the travel direction)
+    float topNear(float x, bool left) const {
         float best = -1e9f;
-        int last = std::min(column(x + 260.f), static_cast<int>(columnTop.size()) - 1);
-        for (int c = column(x - 30.f); c <= last; c++) best = std::max(best, columnTop[c]);
+        int lo = column(left ? x - 260.f : x - 30.f);
+        int hi = column(left ? x + 30.f : x + 260.f);
+        int last = std::min(hi, static_cast<int>(columnTop.size()) - 1);
+        for (int c = lo; c <= last; c++) best = std::max(best, columnTop[c]);
         return best;
     }
 
@@ -209,7 +213,7 @@ struct BotPlanner {
         if (kind == KindOrbYellow && (ship || ufo)) v = 8.f;
         if (kind == KindOrbPink) v = jump * (ship ? 0.37f : ufo ? 0.42f : ball ? 0.77f : 0.72f);
         if (kind == KindOrbRed) v = jump * (ship ? 1.f : ufo ? 1.02f : ball ? 1.34f : 1.38f);
-        if (kind == KindOrbBlue) v = jump * 0.4f;
+        if (kind == KindOrbBlue) v = jump * 0.8f;  // ORB_BLUE; botFlip() applies the 0.5 flip keep below
         if (kind == KindOrbGreen) v = ship ? -jump * 0.7f : ufo ? -8.f : -jump;
         s.vy = v * (s.flipped ? -1.f : 1.f);
         if (gravity) botFlip(s);
@@ -238,7 +242,12 @@ struct BotPlanner {
         if (k == KindNormal && s.flipped) botFlip(s);
         if (k == KindBig) s.mini = false;
         if (k == KindMini) s.mini = true;
-        if (k >= KindSpeed0) s.speed = k - KindSpeed0;
+        if (k >= KindSpeed0 && k <= KindSpeed4) s.speed = k - KindSpeed0;
+        // mirror portals reverse the direction of travel (right <-> left); the engine
+        // mirrors the object positions at runtime, so the planner just tracks the flag
+        // and moves in the opposite x direction (botBuildWorld is refreshed on change)
+        if (k == KindMirrorInverse) s.left = true;
+        if (k == KindMirrorNormal) s.left = false;
         if (k >= KindCube && k <= KindWave) {
             int mode = k - KindCube;  // same order as BotMode
             if (s.mode != mode) {
@@ -266,7 +275,7 @@ struct BotPlanner {
             }
         }
         float const half = botHalf(s);
-        float const dx = phys.vx[s.speed];
+        float const dx = (s.left ? -phys.vx[s.speed] : phys.vx[s.speed]);
         float up = s.flipped ? -1.f : 1.f;
         bool const wave = s.mode == ModeWave;
 
@@ -285,7 +294,13 @@ struct BotPlanner {
                 vy = std::clamp(vy - phys.g * mult * extra * boost, -6.4f * boost, 8.f * boost);
             } else if (s.mode == ModeBall) {
                 if (s.ground && click) {  // leave the surface and switch gravity
-                    static float const flick[5] = {3.186f, 3.354f, 3.426f, 3.369f, 3.369f};
+                    // Real ball flip (updateJump): set y_vel = yStart, then flipGravity
+                    // keeps 0.5 (GRAVITY_FLIP_KEEP) and BALL_SWITCH_KEEP keeps 0.6, so the
+                    // final velocity is yStart * 0.3. botFlip() below applies the 0.5, so
+                    // store the pre-flip value (yStart * 0.6) here; the old array was the
+                    // final value and got halved again -> the bot modelled the ball arc at
+                    // half speed, which is why Cycles' ball section (36-54%) was unwinnable.
+                    static float const flick[5] = {6.372f, 6.708f, 6.852f, 6.738f, 6.738f};
                     s.vy = flick[s.speed] * up * (s.mini ? 0.8f : 1.f);
                     botFlip(s);
                     up = -up;
@@ -314,7 +329,7 @@ struct BotPlanner {
             s.ground = s.flipped;
         }
         // upside-down cube with no block above: it is flying out of the level
-        if (s.mode == ModeCube && s.flipped && s.y > std::max(450.f, topNear(s.x) + 120.f)) {
+        if (s.mode == ModeCube && s.flipped && s.y > std::max(450.f, topNear(s.x, s.left) + 120.f)) {
             return false;
         }
 
@@ -397,15 +412,18 @@ struct BotPlanner {
 
     bool gapAhead(BotState const& s, float range, float& out) const {
         float x = s.x, half = botHalf(s);
+        // look ahead in the direction of travel (mirror portals travel leftward)
+        float lo = s.left ? x - range : x - 15.f;
+        float hi = s.left ? x + 15.f : x + range;
         std::pair<float, float> walls[96];
         int count = 0;
-        int firstColumn = column(x - 15.f);
-        int lastColumn = std::min(column(x + range), static_cast<int>(columns.size()) - 1);
+        int firstColumn = column(lo);
+        int lastColumn = std::min(column(hi), static_cast<int>(columns.size()) - 1);
         for (int c = firstColumn; c <= lastColumn; c++) {
             for (int i : columns[c]) {
                 BotBox const& b = boxes[i];
                 if (b.kind > KindHazard || std::max(column(b.x0 - 45.f), firstColumn) != c) continue;
-                if (b.x1 <= x - 15.f || b.x0 >= x + range || count == 96) continue;
+                if (b.x1 <= lo || b.x0 >= hi || count == 96) continue;
                 walls[count++] = {b.y0 - half - 3.f, b.y1 + half + 3.f};
             }
         }
@@ -441,7 +459,8 @@ struct BotPlanner {
         auto q = [](float v) { return static_cast<uint64_t>(std::lround(v) + 32768) & 0xFFFF; };
         bool fine = s.mode == ModeCube || s.mode == ModeBall;
         uint64_t flags = (s.ground ? 1u : 0u) | (prev ? 2u : 0u) | (s.flipped ? 4u : 0u) |
-                         (s.mini ? 8u : 0u) | (static_cast<uint64_t>(s.mode) << 4) |
+                         (s.mini ? 8u : 0u) | (s.left ? 32u : 0u) |
+                         (static_cast<uint64_t>(s.mode) << 4) |
                          (static_cast<uint64_t>(s.speed) << 7);
         return static_cast<uint64_t>(depth) << 44 | q(s.y * (fine ? 4.f : 0.5f)) << 26 |
                q(s.vy * (fine ? 20.f : 2.f)) << 10 | flags;
@@ -520,7 +539,8 @@ struct BotPlanner {
                 n.count = 1;
             } else {
                 bool atPillarEdge = s.mode == ModeCube &&
-                                    !hasFloorUnder(s, s.x + botHalf(s) + 10.f);
+                                    !hasFloorUnder(s, s.x + (s.left ? -(botHalf(s) + 10.f)
+                                                                    : (botHalf(s) + 10.f)));
                 bool first = atPillarEdge || style == StyleEarly;
                 if (random) first = rng() % 2 == 0;
                 choose(n, first);
@@ -587,7 +607,9 @@ struct BotPlanner {
 
         // keep cube jumps at the edge of a raised pillar right at the edge
         if (plan.state[j].mode == ModeCube &&
-            !hasFloorUnder(plan.state[j], plan.state[j].x + botHalf(plan.state[j]) + 10.f)) {
+            !hasFloorUnder(plan.state[j],
+                           plan.state[j].x + (plan.state[j].left ? -(botHalf(plan.state[j]) + 10.f)
+                                                                 : (botHalf(plan.state[j]) + 10.f)))) {
             return;
         }
 
@@ -784,6 +806,8 @@ static int botKind(GameObject* o) {
     if (is(GameObjectType::ShipPortal)) return KindShip;
     if (is(GameObjectType::CubePortal)) return KindCube;
     if (is(GameObjectType::InverseGravityPortal)) return KindInverse;
+    if (is(GameObjectType::InverseMirrorPortal)) return KindMirrorInverse;
+    if (is(GameObjectType::NormalMirrorPortal)) return KindMirrorNormal;
     if (is(GameObjectType::YellowJumpPad)) return KindPadYellow;
     if (is(GameObjectType::PinkJumpPad)) return KindPadPink;
     if (is(GameObjectType::RedJumpPad)) return KindPadRed;
@@ -847,7 +871,7 @@ public:
         int guessHold = 0;
         int cooldown = 0;
         int noise = 0;
-        bool measured = false, lastAir = false, lastFlipped = false;
+        bool measured = false, lastAir = false, lastFlipped = false, lastLeft = false;
         int lastMode = 0, lastSpeed = 1;
         float lastX = 0.f, lastY = 0.f, lastVy = 0.f;
         CCDrawNode* path = nullptr;
@@ -924,6 +948,9 @@ public:
 
         if (!m_fields->built) this->botBuildWorld();
         this->botMeasure(p);
+        // botMeasure may have flagged a mirror-direction change; rebuild against the
+        // engine's mirrored object positions before planning/deciding this tick
+        if (!m_fields->built) this->botBuildWorld();
 
         auto guess = [&] { return this->botDecide(p, tick); };
         this->botHold(practice ? guess() : g_learner.step(tick, guess));
@@ -946,6 +973,7 @@ public:
         float x = p->getPositionX(), y = p->getPositionY();
         float vy = static_cast<float>(p->m_yVelocity);
         bool air = !p->m_isOnGround, flipped = p->m_isUpsideDown;
+        bool left = p->m_isGoingLeft;
         int mode = botModeOf(p), speed = botSpeed(p);
         float size = p->m_vehicleSize < 1.f ? 0.6f : 1.f;
         BotPhysics& ph = g_planner.phys;
@@ -977,6 +1005,14 @@ public:
                        std::abs(y - m_fields->lastY) < 0.01f && std::abs(vy) < 0.01f;
         m_fields->restSteps = resting ? m_fields->restSteps + 1 : 0;
         if (m_fields->restSteps == 3) this->botLearnBand(x, y, 15.f * size);
+
+        // a mirror portal flipped the travel direction: the engine mirrors the object
+        // positions at runtime, so drop the cached world and rebuild it against the
+        // current (mirrored) layout before the next plan
+        if (left != m_fields->lastLeft) {
+            m_fields->lastLeft = left;
+            m_fields->built = false;
+        }
 
         m_fields->measured = true;
         m_fields->lastX = x;
@@ -1034,6 +1070,7 @@ public:
         now.vy = static_cast<float>(p->m_yVelocity);
         now.ground = p->m_isOnGround;
         now.flipped = p->m_isUpsideDown;
+        now.left = p->m_isGoingLeft;
         now.mini = p->m_vehicleSize < 1.f;
         now.mode = botModeOf(p);
         now.speed = botSpeed(p);
@@ -1113,12 +1150,18 @@ public:
 
         // 2) Match current player X to the plan
         int i = std::max(m_fields->lastStep, 0);
-        while (i + 1 < size && plan.state[i + 1].x <= now.x + reach) i++;
+        if (now.left) {
+            while (i + 1 < size && plan.state[i + 1].x >= now.x - reach) i++;
+        } else {
+            while (i + 1 < size && plan.state[i + 1].x <= now.x + reach) i++;
+        }
 
         bool fresh = call == m_fields->lastPlanCall + 1;
         int age = call - m_fields->madeCall;
-        bool usedUp = size == 0 || now.x > plan.state[size - 1].x + reach;
-        bool stale = !fresh || (size > 0 && now.x < plan.state[0].x - 5.f);
+        bool usedUp = size == 0 || (now.left ? now.x < plan.state[size - 1].x - reach
+                                             : now.x > plan.state[size - 1].x + reach);
+        bool stale = !fresh || (size > 0 && (now.left ? now.x > plan.state[0].x + 5.f
+                                                      : now.x < plan.state[0].x - 5.f));
         if (!stale) {
             if (usedUp) {
                 stale = age >= 4;
@@ -1126,6 +1169,7 @@ public:
                 BotState const& expect = plan.state[i];
                 bool changed = expect.mode != now.mode || expect.flipped != now.flipped ||
                                expect.mini != now.mini || expect.speed != now.speed ||
+                               expect.left != now.left ||
                                (now.mode != ModeCube && std::abs(expect.ceil - now.ceil) > 1.f);
                 bool off = botOff(plan, i, now);
                 bool clickSoon = false;
@@ -1257,7 +1301,8 @@ public:
             this->markOrbUsed(orb);
             return true;
         }
-        float half = botHalf(now), front = now.x + half;
+        float half = botHalf(now);
+        float front = now.x + (now.left ? -half : half);
         bool want = false;
 
         if (p->m_isSwing) {
@@ -1273,7 +1318,7 @@ public:
         } else if (now.ground) {
             float dir = now.flipped ? -1.f : 1.f;
             float bottom = now.y * dir - half;
-            for (float probe : {front + 10.f, front + 55.f}) {
+            for (float probe : {front + (now.left ? -10.f : 10.f), front + (now.left ? -55.f : 55.f)}) {
                 for (int i : g_planner.boxesAt(probe)) {
                     BotBox const& b = g_planner.boxes[i];
                     if (b.x1 <= now.x - half || b.kind > KindHazard) continue;
@@ -1361,6 +1406,7 @@ public:
         m_fields->restSteps = 0;
         m_fields->built = false;
         m_fields->measured = false;
+        m_fields->lastLeft = false;
         m_fields->lastTick = -1;
         m_fields->startTick = -1;
         m_fields->guessHold = 0;
